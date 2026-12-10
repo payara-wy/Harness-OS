@@ -110,9 +110,9 @@
     </request>
 
     <request name="set_sweep_wave" since="3">
-      <description summary="Configure a full-screen 4-color refractive distortion wave transition (GlassSweep)"/>
+      <description summary="Configure a full-screen 4-color refractive distortion wave or page-gather ripple transition (GlassSweep / GlassGather)"/>
       <arg name="active" type="uint"/>
-      <arg name="origin_mode" type="uint" summary="0=top, 1=bottom, 2=left, 3=right, 4=center"/>
+      <arg name="origin_mode" type="uint" summary="0=top, 1=bottom, 2=left, 3=right, 4=center, 5=gather"/>
       <arg name="origin_x" type="fixed"/>
       <arg name="origin_y" type="fixed"/>
       <arg name="progress" type="fixed"/>

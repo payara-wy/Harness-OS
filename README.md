@@ -16,7 +16,7 @@ Zero browser engine, zero Electron, zero WebGL, zero OS/kernel scaffolding — *
   4. **Pass 4 — Crisp Foreground Overlay**: Composites client typography & vector icons cleanly above the glass.
   5. **Pass 5 — Full-Screen Wave Sweep & Page Gather**: Executes `wave_sweep.frag` for 4-color refractive waves (`Top`/`Bottom`/`Left`/`Right`/`Center` ring + `dusk`) and `origin_mode = 5` gravitational page lean + 40px ring blur + outward ripple (`GlassGather`, used by `GlassToaster` & `GlassSweep`).
 
-- **Toolchain Requirement (MSRV)**: Requires **Rust 1.88+** (`rust-version = "1.88"` declared in workspace `Cargo.toml`, using `slice::as_chunks` / `as_chunks_mut`), a Vulkan 1.3 driver (or Mesa `lavapipe`), and `glslc` (or bundled precompiled SPIR-V via `build.rs`).
+- **Toolchain Requirement (MSRV)**: Requires **Rust 1.88+** (`rust-version = "1.88"` declared in workspace `Cargo.toml`, using `slice::as_chunks` / `as_chunks_mut`), a Vulkan 1.3 driver (or Mesa `lavapipe`), and **`glslc` or `glslangValidator`** (invoked automatically by `build.rs` to compile Vulkan 1.3 SPIR-V shaders).
 
 ---
 
