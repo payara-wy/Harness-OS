@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_DIR="${ROOT_DIR}/shaders/spv"
+mkdir -p "${OUT_DIR}"
+
+if ! command -v glslc >/dev/null 2>&1; then
+  echo "Error: glslc not found. Install shaderc / Vulkan SDK or glslang-tools." >&2
+  exit 1
+fi
+
+for src in \
+  "${ROOT_DIR}/shaders/downsample13tap.comp" \
+  "${ROOT_DIR}/shaders/liquid_glass.vert" \
+  "${ROOT_DIR}/shaders/liquid_glass.frag"
+do
+  name="$(basename "${src}")"
+  echo "Compiling ${name} -> ${name}.spv"
+  glslc --target-env=vulkan1.3 -O "${src}" -o "${OUT_DIR}/${name}.spv"
+done
+
+echo "Done. Compiled SPIR-V files are in ${OUT_DIR}"

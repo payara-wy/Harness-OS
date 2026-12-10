@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/smithay-liquid-glass",
+    "crates/harness-glass-protocol",
+    "crates/harness-glass-kit",
+    "crates/harness-compositor",
+    "crates/harness-glass-gallery",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ash = "0.38"
+bytemuck = { version = "1.16", features = ["derive"] }
+thiserror = "1.0"
+wayland-server = "0.31"
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["server", "client", "unstable"] }
+smithay-liquid-glass = { path = "crates/smithay-liquid-glass" }
+harness-glass-protocol = { path = "crates/harness-glass-protocol" }
+harness-glass-kit = { path = "crates/harness-glass-kit" }

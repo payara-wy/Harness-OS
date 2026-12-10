@@ -1,0 +1,2247 @@
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+use std::time::Instant;
+
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use half::f16;
+use smithay_liquid_glass::{
+    builtin_shaders, bytes_to_spv_words, BackdropMipPyramid, GlassInstance, GlassRendererConfig,
+    GlassRuntimeConfig, HardwareCapabilities, LiquidGlassRenderer, PhysicalRect,
+    ResolvedRuntimeConfig, SweepWaveParams, VulkanPipelineCache, WaveSweepRenderer,
+};
+
+use crate::dmabuf::{import_dmabuf_to_vulkan, DmaBufBufferData, ImportedDmaBufImage};
+
+const OVERLAY_VERT_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spv/surface_overlay.vert.spv"));
+const OVERLAY_FRAG_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spv/surface_overlay.frag.spv"));
+
+/// 局部脏矩形面积占全屏比例默认阈值（低于阈值启用子矩形纹理上传 + Tile-Scoped 13-Tap Compute Mip）
+pub const PARTIAL_DAMAGE_AREA_THRESHOLD: f32 =
+    smithay_liquid_glass::DEFAULT_GPU_PARTIAL_DAMAGE_THRESHOLD;
+
+/// 将 Wayland `wl_surface.damage_buffer` 列表合并为对齐后的单个有效脏矩形（使用默认阈值）。
+pub fn merge_damage_rect(
+    rects: &[PhysicalRect],
+    width: u32,
+    height: u32,
+    align_even: bool,
+) -> Option<vk::Rect2D> {
+    merge_damage_rect_with_threshold(
+        rects,
+        width,
+        height,
+        align_even,
+        PARTIAL_DAMAGE_AREA_THRESHOLD,
+    )
+}
+
+/// 使用显式 `threshold`（`0.0..=1.05`）合并 Wayland 脏矩形；
+/// 若覆盖面积比例 `>= threshold`，返回 `None` 自动切换为全屏连续上传与全屏 Mip。
+pub fn merge_damage_rect_with_threshold(
+    rects: &[PhysicalRect],
+    width: u32,
+    height: u32,
+    align_even: bool,
+    threshold: f32,
+) -> Option<vk::Rect2D> {
+    if rects.is_empty() || width == 0 || height == 0 || threshold <= 0.0 {
+        return None;
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let wi = width as i32;
+    let hi = height as i32;
+
+    for r in rects {
+        if r.width <= 0 || r.height <= 0 {
+            continue;
+        }
+        let x0 = r.x.clamp(0, wi);
+        let y0 = r.y.clamp(0, hi);
+        let x1 = r.x.saturating_add(r.width).clamp(0, wi);
+        let y1 = r.y.saturating_add(r.height).clamp(0, hi);
+        if x1 > x0 && y1 > y0 {
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    if align_even {
+        min_x &= !1;
+        min_y &= !1;
+        max_x = (max_x + 1) & !1;
+        max_y = (max_y + 1) & !1;
+        max_x = max_x.min(wi);
+        max_y = max_y.min(hi);
+    }
+    let rw = (max_x - min_x) as u32;
+    let rh = (max_y - min_y) as u32;
+    let area_ratio = (rw as f64 * rh as f64) / (width as f64 * height as f64);
+    if area_ratio >= threshold as f64 {
+        return None;
+    }
+    Some(vk::Rect2D {
+        offset: vk::Offset2D { x: min_x, y: min_y },
+        extent: vk::Extent2D {
+            width: rw,
+            height: rh,
+        },
+    })
+}
+
+fn build_u8_to_f16_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = f16::from_f32(i as f32 / 255.0).to_bits();
+    }
+    lut
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Atmosphere {
+    Glacier,
+    Alabaster,
+    Obsidian,
+    ShowcaseStudio,
+    GalleryLight,
+    GalleryDark,
+}
+
+impl Atmosphere {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "alabaster" | "light" => Self::Alabaster,
+            "obsidian" | "dark" | "night" => Self::Obsidian,
+            "studio" | "showcase" | "buttons" => Self::ShowcaseStudio,
+            "gallery" | "gallery-light" | "kit" => Self::GalleryLight,
+            "gallery-dark" | "kit-dark" => Self::GalleryDark,
+            _ => Self::Glacier,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct OverlayPush {
+    screen_size: [f32; 2],
+    origin: [f32; 2],
+    size: [f32; 2],
+    reserved: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompositePassReport {
+    pub ran_downsample: bool,
+    pub used_partial_mip: bool,
+    pub used_partial_overlay: bool,
+    pub mip_dirty_area_pct: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameRenderStats {
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub mip_extent: (u32, u32),
+    pub mip_levels: u32,
+    pub glass_panels: usize,
+    pub ssbo_bytes: usize,
+    pub glass_draw_calls: u32,
+    pub overlay_draw_calls: u32,
+    pub wave_draw_calls: u32,
+    pub ran_downsample_pass: bool,
+    pub used_partial_mip: bool,
+    pub used_partial_overlay: bool,
+    pub used_dmabuf: bool,
+    pub mip_dirty_area_pct: f32,
+    pub gpu_ms: f64,
+}
+
+/// 单个 Wayland 表面单次 Instanced Draw 支持的最大液态玻璃面板容量
+pub const MAX_GLASS_INSTANCES: usize = 512;
+
+pub fn find_memory_type(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_filter: u32,
+    flags: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    (0..props.memory_type_count).find(|&i| {
+        (type_filter & (1 << i)) != 0
+            && props.memory_types[i as usize].property_flags.contains(flags)
+    })
+}
+
+unsafe fn create_host_buffer(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    size: vk::DeviceSize,
+    usage: vk::BufferUsageFlags,
+) -> (vk::Buffer, vk::DeviceMemory) {
+    let info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = device.create_buffer(&info, None).expect("create_buffer");
+    let reqs = device.get_buffer_memory_requirements(buffer);
+    let mem_props = instance.get_physical_device_memory_properties(phys_dev);
+    let mem_type = find_memory_type(
+        &mem_props,
+        reqs.memory_type_bits,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )
+    .expect("host coherent memory type");
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(reqs.size)
+        .memory_type_index(mem_type);
+    let memory = device.allocate_memory(&alloc, None).expect("allocate_memory");
+    device
+        .bind_buffer_memory(buffer, memory, 0)
+        .expect("bind_buffer_memory");
+    (buffer, memory)
+}
+
+unsafe fn create_2d_image(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> (vk::Image, vk::DeviceMemory, vk::ImageView) {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = device.create_image(&info, None).expect("create_image");
+    let reqs = device.get_image_memory_requirements(image);
+    let mem_props = instance.get_physical_device_memory_properties(phys_dev);
+    let mem_type = find_memory_type(
+        &mem_props,
+        reqs.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )
+    .expect("device local memory");
+    let memory = device
+        .allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(reqs.size)
+                .memory_type_index(mem_type),
+            None,
+        )
+        .expect("alloc image memory");
+    device
+        .bind_image_memory(image, memory, 0)
+        .expect("bind image memory");
+    let view = device
+        .create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        )
+        .expect("create image view");
+    (image, memory, view)
+}
+
+/// 生成高动态光学环境光场（专为液态玻璃边缘曲率折射调校）
+pub fn generate_atmosphere_backdrop(
+    width: u32,
+    height: u32,
+    atmosphere: Atmosphere,
+    phase: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let pixel_count = (width * height) as usize;
+    let mut bgra8 = vec![0u8; pixel_count * 4];
+    let mut rgba16f = vec![0u8; pixel_count * 8];
+    let wf = width as f32;
+    let hf = height as f32;
+
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / hf;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / wf;
+
+            let wave1 = (u * 6.8 + (v * 4.2 + phase).sin() * 0.85 + v * 2.1).sin();
+            let ribbon1 = (1.0 - wave1.abs()).powf(4.6);
+            let wave2 = (u * 10.6 - (v * 5.8 - phase * 0.7).cos() * 0.72 - v * 3.4).cos();
+            let ribbon2 = (1.0 - wave2.abs()).powf(6.2);
+
+            let d1 = ((u - 0.18).powi(2) * 1.45 + (v - 0.24).powi(2)).sqrt();
+            let orb1 = (-d1 * d1 * 5.4).exp();
+
+            let d2 = ((u - 0.82).powi(2) * 1.35 + (v - 0.30).powi(2)).sqrt();
+            let orb2 = (-d2 * d2 * 4.6).exp();
+
+            let d3 = ((u - 0.52).powi(2) * 1.15 + (v - 0.82).powi(2)).sqrt();
+            let orb3 = (-d3 * d3 * 4.5).exp();
+
+            let (r, g, b) = match atmosphere {
+                Atmosphere::Alabaster => {
+                    let br = 0.84 + 0.11 * (1.0 - v) + 0.03 * u;
+                    let bg = 0.89 + 0.08 * (1.0 - v);
+                    let bb = 0.94 + 0.05 * u;
+                    (
+                        (br + orb1 * 0.16 - orb2 * 0.12 + orb3 * 0.12 - ribbon1 * 0.14 + ribbon2 * 0.12)
+                            .clamp(0.0, 1.0),
+                        (bg + orb1 * 0.06 + orb2 * 0.03 + orb3 * 0.05 + ribbon1 * 0.02 + ribbon2 * 0.05)
+                            .clamp(0.0, 1.0),
+                        (bb - orb1 * 0.05 + orb2 * 0.08 - orb3 * 0.03 + ribbon1 * 0.10 - ribbon2 * 0.04)
+                            .clamp(0.0, 1.0),
+                    )
+                }
+                Atmosphere::Obsidian => {
+                    let br = 0.02 + 0.04 * (1.0 - v);
+                    let bg = 0.06 + 0.09 * (1.0 - v);
+                    let bb = 0.09 + 0.12 * (1.0 - v);
+                    (
+                        (br + orb1 * 0.45 + orb2 * 0.06 + orb3 * 0.18 + ribbon1 * 0.16 + ribbon2 * 0.34)
+                            .clamp(0.0, 1.0),
+                        (bg + orb1 * 0.25 + orb2 * 0.34 + orb3 * 0.26 + ribbon1 * 0.38 + ribbon2 * 0.22)
+                            .clamp(0.0, 1.0),
+                        (bb + orb1 * 0.12 + orb2 * 0.40 + orb3 * 0.30 + ribbon1 * 0.42 + ribbon2 * 0.12)
+                            .clamp(0.0, 1.0),
+                    )
+                }
+                Atmosphere::ShowcaseStudio => {
+                    // 对齐 liquidglass.onemorethink.dev/docs/button 评测舞台：
+                    // 浅灰画布 + 顶部柔淡 32px 标尺网格（供 Play 按钮弯曲折射）+ 5 枚 #FF6B35 珊瑚橙测试圆盘
+                    let mut r = 0.922f32;
+                    let mut g = 0.926f32;
+                    let mut b = 0.932f32;
+
+                    let xf = x as f32;
+                    let yf = y as f32;
+
+                    // 1. 顶部两个 Play 按钮背后的径向渐隐 32px 精细网格
+                    for &(gx, gy) in &[(490.0f32, 198.0f32), (950.0f32, 198.0f32)] {
+                        let dx = (xf - gx) / 210.0;
+                        let dy = (yf - gy) / 115.0;
+                        let rad = (dx * dx + dy * dy).sqrt();
+                        if rad < 1.0 {
+                            let fade = (1.0 - rad).powf(1.4);
+                            let line_x = (xf % 32.0).abs() < 1.0;
+                            let line_y = (yf % 32.0).abs() < 1.0;
+                            if line_x || line_y {
+                                let k = 0.14 * fade;
+                                r *= 1.0 - k;
+                                g *= 1.0 - k;
+                                b *= 1.0 - k;
+                            }
+                        }
+                    }
+
+                    // 2. tint 0 / 0.25 / 0.5 / 0.75 / 1 按钮背后的 #FF6B35 珊瑚橙参考圆盘
+                    let disc_y = 534.0f32;
+                    let disc_r = 38.0f32;
+                    for &cx in &[376.0f32, 534.0, 692.0, 850.0, 1008.0] {
+                        let d = ((xf - cx).powi(2) + (yf - disc_y).powi(2)).sqrt();
+                        let cov = (disc_r + 0.75 - d).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            r = r * (1.0 - cov) + 1.00 * cov;
+                            g = g * (1.0 - cov) + 0.42 * cov;
+                            b = b * (1.0 - cov) + 0.21 * cov;
+                        }
+                    }
+                    (r, g, b)
+                }
+                Atmosphere::GalleryLight => {
+                    // 洁净明亮的组件画廊舞台：#EEF0F4 柔和渐变 + 极淡 32px 光学标尺微网格（无固定干扰斑点，确保每个组件曲率折射清晰可见）
+                    let mut r = 0.935 + 0.025 * (1.0 - v) - 0.01 * u;
+                    let mut g = 0.942 + 0.022 * (1.0 - v);
+                    let mut b = 0.955 + 0.015 * u;
+                    let line_x = (x % 32) == 0;
+                    let line_y = (y % 32) == 0;
+                    if line_x || line_y {
+                        r -= 0.032;
+                        g -= 0.032;
+                        b -= 0.028;
+                    }
+                    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+                }
+                Atmosphere::GalleryDark => {
+                    let mut r = 0.055 + 0.035 * (1.0 - v) + orb1 * 0.08;
+                    let mut g = 0.075 + 0.045 * (1.0 - v) + orb2 * 0.10;
+                    let mut b = 0.115 + 0.065 * (1.0 - v) + orb2 * 0.14;
+                    let line_x = (x % 32) == 0;
+                    let line_y = (y % 32) == 0;
+                    if line_x || line_y {
+                        r += 0.028;
+                        g += 0.034;
+                        b += 0.045;
+                    }
+                    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+                }
+                Atmosphere::Glacier => {
+                    let br = 0.04 + 0.11 * (1.0 - v) + 0.05 * u;
+                    let bg = 0.10 + 0.19 * (1.0 - v) + 0.05 * (1.0 - u);
+                    let bb = 0.17 + 0.24 * (1.0 - v) + 0.09 * u;
+                    (
+                        (br + orb1 * 0.66 + orb2 * 0.12 + orb3 * 0.38 + ribbon1 * 0.26 + ribbon2 * 0.46)
+                            .clamp(0.0, 1.0),
+                        (bg + orb1 * 0.42 + orb2 * 0.50 + orb3 * 0.32 + ribbon1 * 0.54 + ribbon2 * 0.40)
+                            .clamp(0.0, 1.0),
+                        (bb + orb1 * 0.24 + orb2 * 0.66 + orb3 * 0.22 + ribbon1 * 0.68 + ribbon2 * 0.26)
+                            .clamp(0.0, 1.0),
+                    )
+                }
+            };
+
+            let idx4 = ((y * width + x) * 4) as usize;
+            bgra8[idx4] = (b * 255.0).round() as u8;
+            bgra8[idx4 + 1] = (g * 255.0).round() as u8;
+            bgra8[idx4 + 2] = (r * 255.0).round() as u8;
+            bgra8[idx4 + 3] = 255;
+
+            let idx8 = ((y * width + x) * 8) as usize;
+            rgba16f[idx8..idx8 + 2].copy_from_slice(&f16::from_f32(r).to_le_bytes());
+            rgba16f[idx8 + 2..idx8 + 4].copy_from_slice(&f16::from_f32(g).to_le_bytes());
+            rgba16f[idx8 + 4..idx8 + 6].copy_from_slice(&f16::from_f32(b).to_le_bytes());
+            rgba16f[idx8 + 6..idx8 + 8].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        }
+    }
+
+    (bgra8, rgba16f)
+}
+
+/// 2D 表面纹理合成管线：
+/// - `blend_enable = false`：用于 Pass 1 VRAM 背景直绘（配合 `LOAD_OP_DONT_CARE`，零 PCIe 冗余传输 & ARM TBDR 零 Tile DRAM 读取）
+/// - `blend_enable = true`：用于 Pass 4 Wayland `wl_surface` 透明前景 UI 层 Premultiplied Alpha 合成
+///
+/// 支持多帧并发环形暂存槽（`staging_slots = 1..=3`）与局部脏矩形子区上传（`vkCmdCopyBufferToImage` sub-rect）。
+struct SurfaceOverlayPipeline {
+    device: ash::Device,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_set: vk::DescriptorSet,
+    sampler: vk::Sampler,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+
+    surface_image: vk::Image,
+    surface_memory: vk::DeviceMemory,
+    surface_view: vk::ImageView,
+    staging_buffer: vk::Buffer,
+    staging_memory: vk::DeviceMemory,
+    staging_ptr: *mut u8,
+    staging_slots: usize,
+    width: u32,
+    height: u32,
+    uploaded_seq: u64,
+    image_initialized: bool,
+    imported_dmabuf: Option<ImportedDmaBufImage>,
+    using_external_view: bool,
+}
+
+impl SurfaceOverlayPipeline {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn new_with_blend(
+        instance: &ash::Instance,
+        phys_dev: vk::PhysicalDevice,
+        device: ash::Device,
+        color_format: vk::Format,
+        width: u32,
+        height: u32,
+        blend_enable: bool,
+        staging_slots: usize,
+        pipeline_cache: vk::PipelineCache,
+    ) -> Self {
+        let staging_slots = staging_slots.clamp(1, 3);
+        let mut img_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        if !blend_enable {
+            img_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+        let (surface_image, surface_memory, surface_view) = create_2d_image(
+            instance,
+            phys_dev,
+            &device,
+            width,
+            height,
+            vk::Format::B8G8R8A8_UNORM,
+            img_usage,
+        );
+
+        let frame_bytes = (width * height * 4) as vk::DeviceSize;
+        let stage_size = frame_bytes * staging_slots as vk::DeviceSize;
+        let (staging_buffer, staging_memory) = create_host_buffer(
+            instance,
+            phys_dev,
+            &device,
+            stage_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        );
+        let staging_ptr = device
+            .map_memory(staging_memory, 0, stage_size, vk::MemoryMapFlags::empty())
+            .expect("map overlay staging") as *mut u8;
+        std::ptr::write_bytes(staging_ptr, 0, stage_size as usize);
+
+        let sampler = device
+            .create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+            .expect("overlay sampler");
+
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let descriptor_set_layout = device
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+            .expect("overlay dsl");
+
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        }];
+        let descriptor_pool = device
+            .create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .pool_sizes(&pool_sizes)
+                    .max_sets(1),
+                None,
+            )
+            .expect("overlay pool");
+
+        let descriptor_set = device
+            .allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(descriptor_pool)
+                    .set_layouts(std::slice::from_ref(&descriptor_set_layout)),
+            )
+            .expect("overlay ds")[0];
+
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(surface_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)],
+            &[],
+        );
+
+        let push_range = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .offset(0)
+            .size(std::mem::size_of::<OverlayPush>() as u32)];
+        let pipeline_layout = device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&descriptor_set_layout))
+                    .push_constant_ranges(&push_range),
+                None,
+            )
+            .expect("overlay pipeline layout");
+
+        let vert_words = bytes_to_spv_words(OVERLAY_VERT_SPV_BYTES).expect("overlay vert spv");
+        let frag_words = bytes_to_spv_words(OVERLAY_FRAG_SPV_BYTES).expect("overlay frag spv");
+        let vert_module = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vert_words), None)
+            .expect("overlay vert module");
+        let frag_module = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&frag_words), None)
+            .expect("overlay frag module");
+
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_module)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(entry),
+        ];
+
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(blend_enable)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachment);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let color_formats = [color_format];
+        let mut rendering_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+
+        let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .layout(pipeline_layout);
+
+        let pipeline = device
+            .create_graphics_pipelines(pipeline_cache, &[gp_info], None)
+            .expect("overlay graphics pipeline")[0];
+
+        Self {
+            device,
+            descriptor_set_layout,
+            descriptor_pool,
+            descriptor_set,
+            sampler,
+            pipeline_layout,
+            pipeline,
+            vert_module,
+            frag_module,
+            surface_image,
+            surface_memory,
+            surface_view,
+            staging_buffer,
+            staging_memory,
+            staging_ptr,
+            staging_slots,
+            width,
+            height,
+            uploaded_seq: 0,
+            image_initialized: false,
+            imported_dmabuf: None,
+            using_external_view: false,
+        }
+    }
+
+    unsafe fn update_descriptor_view(&self, view: vk::ImageView) {
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        self.device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)],
+            &[],
+        );
+    }
+
+    /// 绑定零拷贝导入的 `zwp_linux_dmabuf_v1` `vk::ImageView`，并录制图像布局转换（零 CPU 像素拷贝！）
+    unsafe fn record_bind_external_dmabuf(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        imported: ImportedDmaBufImage,
+        commit_seq: u64,
+    ) {
+        let barrier = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .old_layout(vk::ImageLayout::PREINITIALIZED)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(imported.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barrier,
+        );
+        // 切换外部 DMA-BUF 视图与释放旧导入对象前确保在途命令缓冲已完成引用
+        let _ = self.device.device_wait_idle();
+        self.update_descriptor_view(imported.view);
+        self.imported_dmabuf = Some(imported);
+        self.using_external_view = true;
+        self.uploaded_seq = commit_seq;
+    }
+
+    /// 按需上传整帧或仅上传脏矩形子区（返回是否命中了局部子矩形加速上传）。
+    /// 当 `damage` 为 `Some(rect)` 且图像已初始化时，仅紧凑拷贝脏矩形像素并通过子区 `vkCmdCopyBufferToImage` 增量更新 VRAM。
+    unsafe fn record_upload_region(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        commit_seq: u64,
+        force_upload: bool,
+        bgra_pixels: &[u8],
+        damage: Option<vk::Rect2D>,
+    ) -> bool {
+        if self.using_external_view {
+            let _ = self.device.device_wait_idle();
+            self.update_descriptor_view(self.surface_view);
+            self.imported_dmabuf = None;
+            self.using_external_view = false;
+            self.image_initialized = false;
+        }
+        let expected = (self.width * self.height * 4) as usize;
+        if !force_upload && commit_seq == self.uploaded_seq && commit_seq != 0 && self.image_initialized
+        {
+            return false;
+        }
+        if bgra_pixels.len() != expected {
+            return false;
+        }
+
+        let slot = slot_idx % self.staging_slots;
+        let slot_base = slot * expected;
+
+        let partial = if self.image_initialized {
+            damage.filter(|r| {
+                r.extent.width > 0
+                    && r.extent.height > 0
+                    && r.offset.x >= 0
+                    && r.offset.y >= 0
+                    && (r.offset.x as u32 + r.extent.width) <= self.width
+                    && (r.offset.y as u32 + r.extent.height) <= self.height
+            })
+        } else {
+            None
+        };
+
+        let (old_layout, region, used_partial) = if let Some(rect) = partial {
+            let x0 = rect.offset.x as usize;
+            let y0 = rect.offset.y as usize;
+            let rw = rect.extent.width as usize;
+            let rh = rect.extent.height as usize;
+            let row_bytes = rw * 4;
+            let src_stride = (self.width as usize) * 4;
+
+            for row in 0..rh {
+                let src_off = (y0 + row) * src_stride + x0 * 4;
+                let dst_off = slot_base + row * row_bytes;
+                std::ptr::copy_nonoverlapping(
+                    bgra_pixels.as_ptr().add(src_off),
+                    self.staging_ptr.add(dst_off),
+                    row_bytes,
+                );
+            }
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::BufferImageCopy::default()
+                    .buffer_offset(slot_base as vk::DeviceSize)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D {
+                        x: rect.offset.x,
+                        y: rect.offset.y,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: rect.extent.width,
+                        height: rect.extent.height,
+                        depth: 1,
+                    }),
+                true,
+            )
+        } else {
+            std::ptr::copy_nonoverlapping(
+                bgra_pixels.as_ptr(),
+                self.staging_ptr.add(slot_base),
+                expected,
+            );
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::BufferImageCopy::default()
+                    .buffer_offset(slot_base as vk::DeviceSize)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: self.width,
+                        height: self.height,
+                        depth: 1,
+                    }),
+                false,
+            )
+        };
+
+        let to_dst = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(self.surface_image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+
+        let regions = [region];
+        self.device.cmd_copy_buffer_to_image(
+            cmd,
+            self.staging_buffer,
+            self.surface_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+
+        let to_read = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(self.surface_image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+        self.uploaded_seq = commit_seq;
+        self.image_initialized = true;
+        used_partial
+    }
+
+    unsafe fn record_draw(&self, cmd: vk::CommandBuffer, screen_w: f32, screen_h: f32) {
+        self.device
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+        self.device.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.pipeline_layout,
+            0,
+            &[self.descriptor_set],
+            &[],
+        );
+        let pc = OverlayPush {
+            screen_size: [screen_w, screen_h],
+            origin: [0.0, 0.0],
+            size: [self.width as f32, self.height as f32],
+            reserved: [0.0, 0.0],
+        };
+        self.device.cmd_push_constants(
+            cmd,
+            self.pipeline_layout,
+            vk::ShaderStageFlags::VERTEX,
+            0,
+            bytemuck::bytes_of(&pc),
+        );
+        self.device.cmd_draw(cmd, 4, 1, 0, 0);
+    }
+}
+
+impl Drop for SurfaceOverlayPipeline {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.unmap_memory(self.staging_memory);
+            self.device.destroy_buffer(self.staging_buffer, None);
+            self.device.free_memory(self.staging_memory, None);
+            self.device.destroy_image_view(self.surface_view, None);
+            self.device.destroy_image(self.surface_image, None);
+            self.device.free_memory(self.surface_memory, None);
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device.destroy_shader_module(self.vert_module, None);
+            self.device.destroy_shader_module(self.frag_module, None);
+            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            self.device.destroy_sampler(self.sampler, None);
+        }
+    }
+}
+
+/// 完整的 Vulkan 1.3 五阶段液态玻璃合成引擎：
+///  1. 共享 HDR 背景 + 可选 Wayland Underlay 底层可折射内容写入 mip 0（静态背景仅一次）
+///  2. 13-Tap Compute Mip 金字塔降采样（静态背景日常帧成本 = 0）
+///  3. 单次 Instanced Draw 渲染全部 Wayland `z_glass_shell_v1` v3 液态玻璃面板（含水滴/颈部/透镜放大/磨砂）
+///  4. 单次 Overlay Draw 叠加 Wayland `wl_surface` 透明原生前景 UI 纹理
+///  5. 可选全屏 `WaveSweepRenderer` 四色液态折射色波与页面引力 Gather+Ripple 后处理（Pass 5 Mode 0..5）
+pub struct VulkanGlassEngine {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub phys_dev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue_family_idx: u32,
+    pub queue: vk::Queue,
+    pub device_name: String,
+    pub hw_caps: HardwareCapabilities,
+    pub resolved_cfg: ResolvedRuntimeConfig,
+    pub pipeline_build_ms: f64,
+    pub pipeline_cache_loaded_bytes: usize,
+    pub pipeline_cache_saved_bytes: usize,
+    pub width: u32,
+    pub height: u32,
+    pub color_format: vk::Format,
+
+    pipeline_cache: std::mem::ManuallyDrop<VulkanPipelineCache>,
+    mip_pyramid: std::mem::ManuallyDrop<BackdropMipPyramid>,
+    glass_renderer: std::mem::ManuallyDrop<LiquidGlassRenderer>,
+    backdrop_blit: std::mem::ManuallyDrop<SurfaceOverlayPipeline>,
+    overlay: std::mem::ManuallyDrop<SurfaceOverlayPipeline>,
+    wave_renderer: std::mem::ManuallyDrop<WaveSweepRenderer>,
+
+    base_bgra8: Vec<u8>,
+    composited_bgra8: Vec<u8>,
+    u8_to_f16_lut: [u16; 256],
+    uploaded_underlay_seq: u64,
+    backdrop_upload_seq: u64,
+    staging_slots: usize,
+
+    mip_stage_buf: vk::Buffer,
+    mip_stage_mem: vk::DeviceMemory,
+    mip_stage_ptr: *mut u16,
+
+    offscreen_image: vk::Image,
+    offscreen_mem: vk::DeviceMemory,
+    offscreen_view: vk::ImageView,
+    readback_buf: vk::Buffer,
+    readback_mem: vk::DeviceMemory,
+
+    cmd_pool: vk::CommandPool,
+    cmd_buf: vk::CommandBuffer,
+    fence: vk::Fence,
+    backdrop_dirty: bool,
+    pyramid_initialized: bool,
+}
+
+impl VulkanGlassEngine {
+    /// 创建并初始化 Vulkan 1.3 五阶段液态玻璃合成引擎（自动读取环境变量配置）。
+    ///
+    /// # Safety
+    /// `extra_instance_exts` 中的每个 C 字符串指针在创建 Vulkan Instance 期间必须有效且以 `\0` 结尾。
+    pub unsafe fn new(
+        width: u32,
+        height: u32,
+        atmosphere: Atmosphere,
+        extra_instance_exts: &[*const std::ffi::c_char],
+        enable_swapchain_ext: bool,
+    ) -> Self {
+        let cfg = GlassRuntimeConfig::from_env();
+        Self::new_with_config(
+            width,
+            height,
+            atmosphere,
+            extra_instance_exts,
+            enable_swapchain_ext,
+            &cfg,
+        )
+    }
+
+    /// 使用显式 `GlassRuntimeConfig`（ARM64/x86_64/真机/VM/Live 自适应档位）初始化 Vulkan 1.3 合成引擎。
+    ///
+    /// # Safety
+    /// `extra_instance_exts` 中的每个 C 字符串指针在创建 Vulkan Instance 期间必须有效且以 `\0` 结尾。
+    pub unsafe fn new_with_config(
+        width: u32,
+        height: u32,
+        atmosphere: Atmosphere,
+        extra_instance_exts: &[*const std::ffi::c_char],
+        enable_swapchain_ext: bool,
+        runtime_cfg: &GlassRuntimeConfig,
+    ) -> Self {
+        let shaders = builtin_shaders().expect("smithay-liquid-glass SPIR-V must be compiled");
+        let entry = ash::Entry::load().expect("load libvulkan.so.1");
+        let app_name = c"LiquidGlassKit-Compositor";
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(app_name)
+            .api_version(vk::API_VERSION_1_3);
+        let inst_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(extra_instance_exts);
+        let instance = entry
+            .create_instance(&inst_info, None)
+            .expect("create Vulkan 1.3 instance");
+
+        let phys_devices = instance
+            .enumerate_physical_devices()
+            .expect("enumerate_physical_devices");
+        let (phys_dev, queue_family_idx, props) = phys_devices
+            .into_iter()
+            .find_map(|pd| {
+                let props = instance.get_physical_device_properties(pd);
+                if props.api_version < vk::API_VERSION_1_3 {
+                    return None;
+                }
+                let qfs = instance.get_physical_device_queue_family_properties(pd);
+                let q_idx = qfs.iter().position(|q| {
+                    q.queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })?;
+                Some((pd, q_idx as u32, props))
+            })
+            .expect("Vulkan 1.3 Graphics+Compute device required");
+
+        // 探测设备级 DMA-BUF 与 DRM Format Modifier 支持，完成跨平台硬件自适配
+        let avail_exts = instance
+            .enumerate_device_extension_properties(phys_dev)
+            .unwrap_or_default();
+        let has_ext = |target: &CStr| -> bool {
+            avail_exts
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == target)
+        };
+        let has_ext_mem_fd = has_ext(ash::khr::external_memory_fd::NAME);
+        let has_dmabuf = has_ext_mem_fd && has_ext(ash::ext::external_memory_dma_buf::NAME);
+        let has_drm_modifiers = has_ext(ash::ext::image_drm_format_modifier::NAME);
+
+        let hw_caps = HardwareCapabilities::detect(
+            &props,
+            has_dmabuf,
+            has_drm_modifiers,
+            runtime_cfg.cache_dir.as_deref(),
+        );
+        let device_name = hw_caps.device_name.clone();
+        let resolved_cfg = runtime_cfg.resolve(&hw_caps, vk::Extent2D { width, height });
+        let staging_slots = resolved_cfg.frames_in_flight.clamp(1, 3);
+
+        let queue_priorities = [1.0f32];
+        let queue_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family_idx)
+            .queue_priorities(&queue_priorities)];
+
+        let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if enable_swapchain_ext {
+            dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if resolved_cfg.use_dmabuf {
+            dev_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            dev_exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+            if has_drm_modifiers {
+                dev_exts.push(ash::ext::image_drm_format_modifier::NAME.as_ptr());
+            }
+        }
+
+        let mut vk13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&dev_exts)
+            .push_next(&mut vk13);
+        let device = instance
+            .create_device(phys_dev, &dev_info, None)
+            .expect("create Vulkan 1.3 device");
+        let queue = device.get_device_queue(queue_family_idx, 0);
+
+        // 加载跨架构/多 GPU 隔离持久化 VkPipelineCache（Live 只读环境自动降级至 tmpfs/内存）
+        let t_pipe = Instant::now();
+        let pipeline_cache = VulkanPipelineCache::load_or_create(
+            device.clone(),
+            resolved_cfg.pipeline_cache_file.clone(),
+        )
+        .expect("create VkPipelineCache");
+        let pipeline_cache_loaded_bytes = pipeline_cache.loaded_bytes;
+
+        let color_format = vk::Format::B8G8R8A8_UNORM;
+        // MipScale::Half 时将 Mip 0 降为 1/2 宽高（4x 更少上传字节 + 4x 更少 13-Tap Compute 计算），
+        // 并同步向 Glass/Wave 着色器注入 lod_bias = -1.0 以保持物理模糊半径 100% 一致！
+        let (mip_w, mip_h, mip_levels, mip_lod_bias) = if resolved_cfg.use_half_mip {
+            (width.div_ceil(2).max(2), height.div_ceil(2).max(2), 5u32, -1.0f32)
+        } else {
+            (width, height, 6u32, 0.0f32)
+        };
+
+        let mip_pyramid = BackdropMipPyramid::new_with_cache(
+            &instance,
+            phys_dev,
+            device.clone(),
+            mip_w,
+            mip_h,
+            mip_levels,
+            &shaders.downsample_13tap_comp,
+            pipeline_cache.handle,
+        )
+        .expect("BackdropMipPyramid");
+
+        // 多帧并发时为每帧槽位预留独立 SSBO 切片（MAX_GLASS_INSTANCES * frames_in_flight）
+        let total_ssbo_instances = MAX_GLASS_INSTANCES * staging_slots;
+        let mut glass_renderer = LiquidGlassRenderer::new_with_cache(
+            &instance,
+            phys_dev,
+            device.clone(),
+            GlassRendererConfig {
+                color_format,
+                max_instances: total_ssbo_instances,
+            },
+            &mip_pyramid,
+            &shaders.liquid_glass_vert,
+            &shaders.liquid_glass_frag,
+            pipeline_cache.handle,
+        )
+        .expect("LiquidGlassRenderer");
+        glass_renderer.set_mip_lod_bias(mip_lod_bias);
+
+        // Pass 1 不透明 VRAM 背景直绘管线：配合 Dynamic Rendering LOAD_OP_DONT_CARE，
+        // 静态背景帧 0 字节经 PCIe 复制，ARM TBDR 零 Tile-DRAM 加载开销！
+        let backdrop_blit = SurfaceOverlayPipeline::new_with_blend(
+            &instance,
+            phys_dev,
+            device.clone(),
+            color_format,
+            width,
+            height,
+            false,
+            staging_slots,
+            pipeline_cache.handle,
+        );
+        // 绑定原生全分辨率背景纹理供 Half-Mip 模式下清澈透镜（Tabs/Badge/DateReel/Checkbox）无损锐利折射采样
+        glass_renderer.bind_sharp_backdrop(backdrop_blit.sampler, backdrop_blit.surface_view);
+
+        let overlay = SurfaceOverlayPipeline::new_with_blend(
+            &instance,
+            phys_dev,
+            device.clone(),
+            color_format,
+            width,
+            height,
+            true,
+            staging_slots,
+            pipeline_cache.handle,
+        );
+
+        let mut wave_renderer = WaveSweepRenderer::new_with_cache(
+            device.clone(),
+            color_format,
+            &mip_pyramid,
+            &shaders.wave_sweep_vert,
+            &shaders.wave_sweep_frag,
+            pipeline_cache.handle,
+        )
+        .expect("WaveSweepRenderer");
+        wave_renderer.set_mip_lod_bias(mip_lod_bias);
+
+        let pipeline_build_ms = t_pipe.elapsed().as_secs_f64() * 1000.0;
+        let pipeline_cache_saved_bytes = pipeline_cache.save();
+
+        let mip_frame_bytes = (mip_w * mip_h * 8) as vk::DeviceSize;
+        let mip_stage_bytes = mip_frame_bytes * staging_slots as vk::DeviceSize;
+        let (mip_stage_buf, mip_stage_mem) = create_host_buffer(
+            &instance,
+            phys_dev,
+            &device,
+            mip_stage_bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        );
+        let mip_stage_ptr = device
+            .map_memory(mip_stage_mem, 0, mip_stage_bytes, vk::MemoryMapFlags::empty())
+            .expect("persistently map mip stage") as *mut u16;
+
+        let (offscreen_image, offscreen_mem, offscreen_view) = create_2d_image(
+            &instance,
+            phys_dev,
+            &device,
+            width,
+            height,
+            color_format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        );
+        let (readback_buf, readback_mem) = create_host_buffer(
+            &instance,
+            phys_dev,
+            &device,
+            (width * height * 4) as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        );
+
+        let cmd_pool = device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(queue_family_idx),
+                None,
+            )
+            .expect("cmd_pool");
+        let cmd_buf = device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .expect("cmd_buf")[0];
+        let fence = device
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .expect("fence");
+
+        let mut engine = Self {
+            entry,
+            instance,
+            phys_dev,
+            device,
+            queue_family_idx,
+            queue,
+            device_name,
+            hw_caps,
+            resolved_cfg,
+            pipeline_build_ms,
+            pipeline_cache_loaded_bytes,
+            pipeline_cache_saved_bytes,
+            width,
+            height,
+            color_format,
+            pipeline_cache: std::mem::ManuallyDrop::new(pipeline_cache),
+            mip_pyramid: std::mem::ManuallyDrop::new(mip_pyramid),
+            glass_renderer: std::mem::ManuallyDrop::new(glass_renderer),
+            backdrop_blit: std::mem::ManuallyDrop::new(backdrop_blit),
+            overlay: std::mem::ManuallyDrop::new(overlay),
+            wave_renderer: std::mem::ManuallyDrop::new(wave_renderer),
+            base_bgra8: Vec::new(),
+            composited_bgra8: vec![0u8; (width * height * 4) as usize],
+            u8_to_f16_lut: build_u8_to_f16_lut(),
+            uploaded_underlay_seq: 0,
+            backdrop_upload_seq: 0,
+            staging_slots,
+            mip_stage_buf,
+            mip_stage_mem,
+            mip_stage_ptr,
+            offscreen_image,
+            offscreen_mem,
+            offscreen_view,
+            readback_buf,
+            readback_mem,
+            cmd_pool,
+            cmd_buf,
+            fence,
+            backdrop_dirty: true,
+            pyramid_initialized: false,
+        };
+        engine.update_backdrop(atmosphere, 0.0);
+        engine
+    }
+
+    /// 更新共享环境光场背景并标记下帧重建完整 Mip 金字塔与 VRAM 背景。
+    ///
+    /// # Safety
+    /// 调用者必须确保此时 GPU 队列中没有任何正在读取内部暂存缓冲的未完成命令。
+    pub unsafe fn update_backdrop(&mut self, atmosphere: Atmosphere, phase: f32) {
+        let (bgra8, _rgba16f) =
+            generate_atmosphere_backdrop(self.width, self.height, atmosphere, phase);
+        self.composited_bgra8.copy_from_slice(&bgra8);
+        self.base_bgra8 = bgra8;
+        self.uploaded_underlay_seq = 0;
+        self.backdrop_dirty = true;
+        self.pyramid_initialized = false;
+    }
+
+    /// 局部或全屏合成 Underlay 到 `composited_bgra8`，并将对应区域写入当前帧槽位的 `mip_stage_buf`
+    /// （使用 512B L1 常驻 `u8 -> f16` LUT；Half-Mip 时执行 2×2 盒式预滤波消除锯齿闪烁）。
+    /// 返回 `(mip_dirty_rect, mip_slot_byte_offset)`。
+    unsafe fn stage_composited_backdrop_region(
+        &mut self,
+        slot_idx: usize,
+        underlay_bgra: Option<&[u8]>,
+        dirty_rect: Option<vk::Rect2D>,
+    ) -> (vk::Rect2D, vk::DeviceSize) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let expected_bytes = w * h * 4;
+
+        let (x0, y0, x1, y1) = match dirty_rect {
+            Some(r) => (
+                r.offset.x.max(0) as usize,
+                r.offset.y.max(0) as usize,
+                ((r.offset.x as u32 + r.extent.width).min(self.width)) as usize,
+                ((r.offset.y as u32 + r.extent.height).min(self.height)) as usize,
+            ),
+            None => (0, 0, w, h),
+        };
+
+        // 1. 仅在脏矩形区域内将 Underlay 与基础环境光场合成到 composited_bgra8
+        if self.base_bgra8.len() == expected_bytes {
+            let base = &self.base_bgra8;
+            let dst = &mut self.composited_bgra8;
+            if let Some(src) = underlay_bgra.filter(|s| s.len() == expected_bytes) {
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let p = (row + x) * 4;
+                        let sa = src[p + 3] as u32;
+                        let (b, g, r) = if sa == 0 {
+                            (base[p], base[p + 1], base[p + 2])
+                        } else if sa == 255 {
+                            (src[p], src[p + 1], src[p + 2])
+                        } else {
+                            let inv = 255 - sa;
+                            let ob = (src[p] as u32 + ((base[p] as u32 * inv + 127) / 255))
+                                .min(255) as u8;
+                            let og = (src[p + 1] as u32
+                                + ((base[p + 1] as u32 * inv + 127) / 255))
+                                .min(255) as u8;
+                            let or = (src[p + 2] as u32
+                                + ((base[p + 2] as u32 * inv + 127) / 255))
+                                .min(255) as u8;
+                            (ob, og, or)
+                        };
+                        dst[p] = b;
+                        dst[p + 1] = g;
+                        dst[p + 2] = r;
+                        dst[p + 3] = 255;
+                    }
+                }
+            } else if x0 == 0 && y0 == 0 && x1 == w && y1 == h {
+                dst.copy_from_slice(base);
+            } else {
+                let row_bytes = (x1 - x0) * 4;
+                for y in y0..y1 {
+                    let off = (y * w + x0) * 4;
+                    dst[off..off + row_bytes].copy_from_slice(&base[off..off + row_bytes]);
+                }
+            }
+        }
+
+        // 2. 将对应区域紧凑编码为 RGBA16F 写入当前槽位的 mip_stage_ptr（Full 1:1 或 Half 2×2 盒式预滤波）
+        let mip_w = self.mip_pyramid.extent.width as usize;
+        let mip_h = self.mip_pyramid.extent.height as usize;
+        let slot = slot_idx % self.staging_slots;
+        let mip_slot_u16_offset = slot * mip_w * mip_h * 4;
+        let mip_slot_byte_offset = (mip_slot_u16_offset * 2) as vk::DeviceSize;
+        let lut = &self.u8_to_f16_lut;
+        let one_f16 = lut[255];
+        let src_bgra = &self.composited_bgra8;
+
+        if self.resolved_cfg.use_half_mip {
+            let mx0 = (x0 / 2).min(mip_w.saturating_sub(1));
+            let my0 = (y0 / 2).min(mip_h.saturating_sub(1));
+            let mx1 = x1.div_ceil(2).min(mip_w).max(mx0 + 1).min(mip_w);
+            let my1 = y1.div_ceil(2).min(mip_h).max(my0 + 1).min(mip_h);
+            let mrw = mx1 - mx0;
+            let mrh = my1 - my0;
+
+            let dst16 =
+                std::slice::from_raw_parts_mut(self.mip_stage_ptr.add(mip_slot_u16_offset), mrw * mrh * 4);
+            for ly in 0..mrh {
+                let sy0 = ((my0 + ly) * 2).min(h - 1);
+                let sy1 = (sy0 + 1).min(h - 1);
+                let row0 = sy0 * w;
+                let row1 = sy1 * w;
+                let dst_row = ly * mrw * 4;
+                for lx in 0..mrw {
+                    let sx0 = ((mx0 + lx) * 2).min(w - 1);
+                    let sx1 = (sx0 + 1).min(w - 1);
+                    let p00 = (row0 + sx0) * 4;
+                    let p10 = (row0 + sx1) * 4;
+                    let p01 = (row1 + sx0) * 4;
+                    let p11 = (row1 + sx1) * 4;
+
+                    let avg_b = ((src_bgra[p00] as u32
+                        + src_bgra[p10] as u32
+                        + src_bgra[p01] as u32
+                        + src_bgra[p11] as u32
+                        + 2)
+                        >> 2) as usize;
+                    let avg_g = ((src_bgra[p00 + 1] as u32
+                        + src_bgra[p10 + 1] as u32
+                        + src_bgra[p01 + 1] as u32
+                        + src_bgra[p11 + 1] as u32
+                        + 2)
+                        >> 2) as usize;
+                    let avg_r = ((src_bgra[p00 + 2] as u32
+                        + src_bgra[p10 + 2] as u32
+                        + src_bgra[p01 + 2] as u32
+                        + src_bgra[p11 + 2] as u32
+                        + 2)
+                        >> 2) as usize;
+
+                    let dp = dst_row + lx * 4;
+                    dst16[dp] = lut[avg_r];
+                    dst16[dp + 1] = lut[avg_g];
+                    dst16[dp + 2] = lut[avg_b];
+                    dst16[dp + 3] = one_f16;
+                }
+            }
+
+            (
+                vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: mx0 as i32,
+                        y: my0 as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: mrw as u32,
+                        height: mrh as u32,
+                    },
+                },
+                mip_slot_byte_offset,
+            )
+        } else {
+            let mrw = x1 - x0;
+            let mrh = y1 - y0;
+            let dst16 =
+                std::slice::from_raw_parts_mut(self.mip_stage_ptr.add(mip_slot_u16_offset), mrw * mrh * 4);
+            for ly in 0..mrh {
+                let src_row = (y0 + ly) * w;
+                let dst_row = ly * mrw * 4;
+                for lx in 0..mrw {
+                    let sp = (src_row + x0 + lx) * 4;
+                    let dp = dst_row + lx * 4;
+                    dst16[dp] = lut[src_bgra[sp + 2] as usize];
+                    dst16[dp + 1] = lut[src_bgra[sp + 1] as usize];
+                    dst16[dp + 2] = lut[src_bgra[sp] as usize];
+                    dst16[dp + 3] = one_f16;
+                }
+            }
+
+            (
+                vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: x0 as i32,
+                        y: y0 as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: mrw as u32,
+                        height: mrh as u32,
+                    },
+                },
+                mip_slot_byte_offset,
+            )
+        }
+    }
+
+    /// 兼容旧调用方的单槽全屏录制封装（委托至 `record_composite_to_target_slot`）。
+    ///
+    /// # Safety
+    /// 同 [`Self::record_composite_to_target_slot`]。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_composite_to_target(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        target_image: vk::Image,
+        target_view: vk::ImageView,
+        final_layout: vk::ImageLayout,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        sweep: &SweepWaveParams,
+        pointer_pos: [f32; 2],
+        light_mix: f32,
+    ) -> bool {
+        self.record_composite_to_target_slot(
+            cmd,
+            0,
+            target_image,
+            target_view,
+            final_layout,
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            &[],
+            overlay_seq,
+            overlay_bgra,
+            &[],
+            sweep,
+            pointer_pos,
+            light_mix,
+        )
+        .ran_downsample
+    }
+
+    /// 多帧并发（`slot_idx = 0..frames_in_flight`）+ 局部脏区增量上传 + Tile-Scoped 13-Tap Compute Mip +
+    /// 单 Pass `LOAD_OP_DONT_CARE`（ARM TBDR 零 Tile DRAM 读取 & 静态背景 0 PCIe 拷贝）合成录制！
+    ///
+    /// # Safety
+    /// - `cmd` 必须处于已开启的录制状态且所属队列与 `self.device` 匹配；
+    /// - `slot_idx % frames_in_flight` 对应的上一轮 GPU 提交必须已通过 Fence 同步完成；
+    /// - `target_image` 与 `target_view` 必须具有 `self.width × self.height` 尺寸及 `COLOR_ATTACHMENT` 用途。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_composite_to_target_slot(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        target_image: vk::Image,
+        target_view: vk::ImageView,
+        final_layout: vk::ImageLayout,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_damage: &[PhysicalRect],
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        overlay_damage: &[PhysicalRect],
+        sweep: &SweepWaveParams,
+        pointer_pos: [f32; 2],
+        light_mix: f32,
+    ) -> CompositePassReport {
+        let mut report = CompositePassReport::default();
+        let slot = slot_idx % self.staging_slots;
+        let base_instance = slot * MAX_GLASS_INSTANCES;
+
+        let upload_slice = if glass_instances.len() > MAX_GLASS_INSTANCES {
+            eprintln!(
+                "[harness-compositor] warning: clamping {} glass panels to {}",
+                glass_instances.len(),
+                MAX_GLASS_INSTANCES
+            );
+            &glass_instances[..MAX_GLASS_INSTANCES]
+        } else {
+            glass_instances
+        };
+        let instance_count = self
+            .glass_renderer
+            .update_instances_at(base_instance, upload_slice)
+            .expect("upload GlassInstance SSBO slot");
+
+        let need_backdrop_update = self.backdrop_dirty || underlay_seq != self.uploaded_underlay_seq;
+        if need_backdrop_update {
+            let can_partial = self.pyramid_initialized
+                && !self.backdrop_dirty
+                && self.resolved_cfg.partial_damage_mip;
+            let dirty_rect = if can_partial {
+                merge_damage_rect_with_threshold(
+                    underlay_damage,
+                    self.width,
+                    self.height,
+                    true,
+                    self.resolved_cfg.partial_damage_threshold,
+                )
+            } else {
+                None
+            };
+
+            let (mip_rect, mip_slot_byte_offset) =
+                self.stage_composited_backdrop_region(slot, underlay_bgra, dirty_rect);
+
+            self.backdrop_upload_seq = self.backdrop_upload_seq.wrapping_add(1).max(1);
+            let _ = self.backdrop_blit.record_upload_region(
+                cmd,
+                slot,
+                self.backdrop_upload_seq,
+                true,
+                &self.composited_bgra8,
+                dirty_rect,
+            );
+
+            let is_partial_mip = dirty_rect.is_some() && self.pyramid_initialized;
+            let mip0_old_layout = if is_partial_mip {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            };
+            let mip0_to_dst = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(mip0_old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(self.mip_pyramid.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &mip0_to_dst,
+            );
+
+            let mip_copy = [vk::BufferImageCopy::default()
+                .buffer_offset(mip_slot_byte_offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D {
+                    x: mip_rect.offset.x,
+                    y: mip_rect.offset.y,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: mip_rect.extent.width,
+                    height: mip_rect.extent.height,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_buffer_to_image(
+                cmd,
+                self.mip_stage_buf,
+                self.mip_pyramid.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &mip_copy,
+            );
+
+            // Pass 2: 全屏或 Tile-Scoped 13-Tap Compute Mip 降采样
+            self.mip_pyramid.record_downsample_region(
+                cmd,
+                if is_partial_mip { Some(mip_rect) } else { None },
+                self.pyramid_initialized,
+            );
+
+            let total_mip_px = (self.mip_pyramid.extent.width as f64
+                * self.mip_pyramid.extent.height as f64)
+                .max(1.0);
+            let dirty_mip_px = mip_rect.extent.width as f64 * mip_rect.extent.height as f64;
+            report.ran_downsample = true;
+            report.used_partial_mip = is_partial_mip;
+            report.mip_dirty_area_pct = (100.0 * dirty_mip_px / total_mip_px) as f32;
+
+            self.uploaded_underlay_seq = underlay_seq;
+            self.backdrop_dirty = false;
+            self.pyramid_initialized = true;
+        }
+
+        // 若有 Wayland 客户端提交的透明 UI 层，按需整帧或子矩形增量上传纹理
+        if let Some(pixels) = overlay_bgra {
+            let ov_dirty = if self.resolved_cfg.partial_damage_mip {
+                merge_damage_rect_with_threshold(
+                    overlay_damage,
+                    self.width,
+                    self.height,
+                    false,
+                    self.resolved_cfg.partial_damage_threshold,
+                )
+            } else {
+                None
+            };
+            report.used_partial_overlay = self.overlay.record_upload_region(
+                cmd,
+                slot,
+                overlay_seq,
+                false,
+                pixels,
+                ov_dirty,
+            );
+        }
+
+        // 硬件自适配 Pass 1 背景呈现：
+        // - 真实 GPU / ARM TBDR (Mali/Adreno/Apple Silicon)：Dynamic Rendering `LOAD_OP_DONT_CARE` + 不透明纹理直绘，
+        //   在片上 Tile SRAM 内单 Pass 合成，节省 1.25 GB/s 外部 DRAM Tile 加载带宽！
+        // - 软渲 / VM (llvmpipe/lavapipe)：纯设备内存 `vkCmdCopyImage` SIMD 块拷贝替代 130 万像素软件片元采样，省 ~15ms/帧！
+        let use_transfer_copy = self.hw_caps.is_software_or_vm;
+        let color_load_op = if use_transfer_copy {
+            let pre_copy = [
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(self.backdrop_blit.surface_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(target_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+            ];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre_copy,
+            );
+            let copy_reg = [vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .dst_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .extent(vk::Extent3D {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image(
+                cmd,
+                self.backdrop_blit.surface_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy_reg,
+            );
+            let post_copy = [
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(self.backdrop_blit.surface_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(target_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+            ];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &post_copy,
+            );
+            vk::AttachmentLoadOp::LOAD
+        } else {
+            let target_to_color = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(target_image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &target_to_color,
+            );
+            vk::AttachmentLoadOp::DONT_CARE
+        };
+
+        let attachment = [vk::RenderingAttachmentInfo::default()
+            .image_view(target_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(color_load_op)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let render_info = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: self.width,
+                    height: self.height,
+                },
+            })
+            .layer_count(1)
+            .color_attachments(&attachment);
+
+        self.device.cmd_begin_rendering(cmd, &render_info);
+        self.device.cmd_set_viewport(
+            cmd,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: self.width as f32,
+                height: self.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        self.device.cmd_set_scissor(
+            cmd,
+            0,
+            &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: self.width,
+                    height: self.height,
+                },
+            }],
+        );
+
+        // Pass 1（真机 GPU / ARM TBDR）：不透明 VRAM 背景直绘（零混合，覆盖 100% 像素）
+        if !use_transfer_copy {
+            self.backdrop_blit
+                .record_draw(cmd, self.width as f32, self.height as f32);
+        }
+
+        // Pass 3: 单次 Instanced Draw 渲染全部液态玻璃（采样 per-slot SSBO 切片）
+        self.glass_renderer.record_draw_with_pointer(
+            cmd,
+            self.width as f32,
+            self.height as f32,
+            pointer_pos,
+            light_mix,
+            base_instance as u32,
+            instance_count,
+        );
+
+        // Pass 4: Wayland 透明前景 UI 叠加层（支持 wl_shm 与 zwp_linux_dmabuf_v1 零拷贝直绑）
+        if overlay_bgra.is_some() || self.overlay.using_external_view {
+            self.overlay
+                .record_draw(cmd, self.width as f32, self.height as f32);
+        }
+
+        // Pass 5: 可选全屏色波 / 页面引力 Gather + Ripple
+        if sweep.active {
+            self.wave_renderer
+                .record_draw(cmd, self.width as f32, self.height as f32, sweep);
+        }
+        self.device.cmd_end_rendering(cmd);
+
+        let (dst_access, dst_stage) = if final_layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+            (vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::TRANSFER)
+        } else {
+            (vk::AccessFlags::empty(), vk::PipelineStageFlags::BOTTOM_OF_PIPE)
+        };
+        let to_final = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(dst_access)
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(final_layout)
+            .image(target_image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_final,
+        );
+
+        report
+    }
+
+    /// 当 Wayland 客户端通过 `zwp_linux_dmabuf_v1` 提交硬件零拷贝前景缓冲区时，直接将其 FD 导入为 Vulkan 采样视图。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `cmd` 处于录制状态（不在 DynamicRendering 内）且设备已启用 DMA-BUF 扩展。
+    pub unsafe fn try_bind_overlay_dmabuf(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        dmabuf: &DmaBufBufferData,
+        commit_seq: u64,
+    ) -> bool {
+        if !self.resolved_cfg.use_dmabuf {
+            return false;
+        }
+        match import_dmabuf_to_vulkan(
+            &self.instance,
+            self.phys_dev,
+            &self.device,
+            self.hw_caps.has_drm_modifiers,
+            dmabuf,
+        ) {
+            Ok(imported) => {
+                self.overlay
+                    .record_bind_external_dmabuf(cmd, imported, commit_seq);
+                true
+            }
+            Err(err) => {
+                eprintln!("[harness-compositor] DMA-BUF zero-copy import fallback to wl_shm: {err}");
+                false
+            }
+        }
+    }
+
+    /// 返回当前已零拷贝绑定到前景层的外部内存句柄类型（`DMA_BUF_EXT` 或 `OPAQUE_FD`）
+    pub fn imported_overlay_handle_type(&self) -> Option<vk::ExternalMemoryHandleTypeFlags> {
+        self.overlay.imported_dmabuf.as_ref().map(|d| d.handle_type)
+    }
+
+    /// 离屏渲染完整一帧并输出 PNG（支持 GPU 与 Mesa Lavapipe）。
+    ///
+    /// # Safety
+    /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_offscreen_png(
+        &mut self,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        sweep: &SweepWaveParams,
+        out_path: &Path,
+    ) -> FrameRenderStats {
+        self.render_offscreen_frame_with_damage(
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            &[],
+            overlay_seq,
+            overlay_bgra,
+            &[],
+            sweep,
+            Some(out_path),
+        )
+    }
+
+    /// 动态调整局部脏区切换阈值（`0.0` = 强制全屏，`> 1.0` = 强制局部，供压力测试精准标定切换拐点）
+    pub fn set_partial_damage_threshold(&mut self, threshold: f32) {
+        self.resolved_cfg.partial_damage_threshold = threshold.clamp(0.0, 1.05);
+    }
+
+    /// 携带脏矩形离屏渲染一帧（`out_path = None` 时仅执行纯 GPU 渲染与同步，适合精确性能基准测试）。
+    ///
+    /// # Safety
+    /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_offscreen_frame_with_damage(
+        &mut self,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_damage: &[PhysicalRect],
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        overlay_damage: &[PhysicalRect],
+        sweep: &SweepWaveParams,
+        out_path: Option<&Path>,
+    ) -> FrameRenderStats {
+        self.render_offscreen_frame_full(
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            underlay_damage,
+            overlay_seq,
+            overlay_bgra,
+            None,
+            overlay_damage,
+            sweep,
+            out_path,
+            None,
+        )
+    }
+
+    /// 完整离屏渲染入口：同时支持 `zwp_linux_dmabuf_v1` 零拷贝前景绑定、局部脏区上传、PNG 导出与内存 RGBA 回读校验。
+    ///
+    /// # Safety
+    /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_offscreen_frame_full(
+        &mut self,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_damage: &[PhysicalRect],
+        overlay_seq: u64,
+        mut overlay_bgra: Option<&[u8]>,
+        overlay_dmabuf: Option<&DmaBufBufferData>,
+        overlay_damage: &[PhysicalRect],
+        sweep: &SweepWaveParams,
+        out_path: Option<&Path>,
+        readback_rgba: Option<&mut Vec<u8>>,
+    ) -> FrameRenderStats {
+        let t0 = Instant::now();
+        self.device
+            .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+            .expect("reset cmd");
+        self.device
+            .begin_command_buffer(
+                self.cmd_buf,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .expect("begin cmd");
+
+        let mut used_dmabuf = false;
+        if let Some(dmabuf) = overlay_dmabuf {
+            if self.try_bind_overlay_dmabuf(self.cmd_buf, dmabuf, overlay_seq) {
+                overlay_bgra = None;
+                used_dmabuf = true;
+            }
+        }
+
+        let need_readback = out_path.is_some() || readback_rgba.is_some();
+        let final_layout = if need_readback {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
+
+        let report = self.record_composite_to_target_slot(
+            self.cmd_buf,
+            0,
+            self.offscreen_image,
+            self.offscreen_view,
+            final_layout,
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            underlay_damage,
+            overlay_seq,
+            overlay_bgra,
+            overlay_damage,
+            sweep,
+            [self.width as f32 * 0.35, self.height as f32 * 0.2],
+            0.35,
+        );
+
+        if need_readback {
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image_to_buffer(
+                self.cmd_buf,
+                self.offscreen_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.readback_buf,
+                &region,
+            );
+        }
+        self.device.end_command_buffer(self.cmd_buf).expect("end cmd");
+
+        self.device.reset_fences(&[self.fence]).expect("reset fence");
+        let cmds = [self.cmd_buf];
+        self.device
+            .queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                self.fence,
+            )
+            .expect("queue_submit");
+        self.device
+            .wait_for_fences(&[self.fence], true, u64::MAX)
+            .expect("wait_for_fences");
+        let gpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if need_readback {
+            let byte_len = (self.width * self.height * 4) as usize;
+            let ptr = self
+                .device
+                .map_memory(
+                    self.readback_mem,
+                    0,
+                    byte_len as vk::DeviceSize,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("map readback") as *const u8;
+            let raw_bgra = std::slice::from_raw_parts(ptr, byte_len);
+            let mut rgba = vec![0u8; byte_len];
+            for (dst, src) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(raw_bgra.as_chunks::<4>().0.iter())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+            self.device.unmap_memory(self.readback_mem);
+
+            if let Some(out_path) = out_path {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).expect("create png output dir");
+                    }
+                }
+                let file = File::create(out_path).expect("create png");
+                let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().expect("png header");
+                writer.write_image_data(&rgba).expect("png pixels");
+            }
+            if let Some(out_vec) = readback_rgba {
+                *out_vec = rgba;
+            }
+        }
+
+        let rendered_panels = glass_instances.len().min(MAX_GLASS_INSTANCES);
+        FrameRenderStats {
+            device_name: self.device_name.clone(),
+            width: self.width,
+            height: self.height,
+            mip_extent: (
+                self.mip_pyramid.extent.width,
+                self.mip_pyramid.extent.height,
+            ),
+            mip_levels: self.mip_pyramid.mip_levels,
+            glass_panels: rendered_panels,
+            ssbo_bytes: std::mem::size_of_val(&glass_instances[..rendered_panels]),
+            glass_draw_calls: if rendered_panels == 0 { 0 } else { 1 },
+            overlay_draw_calls: if overlay_bgra.is_some() || used_dmabuf || self.overlay.using_external_view {
+                1
+            } else {
+                0
+            },
+            wave_draw_calls: if sweep.active { 1 } else { 0 },
+            ran_downsample_pass: report.ran_downsample,
+            used_partial_mip: report.used_partial_mip,
+            used_partial_overlay: report.used_partial_overlay,
+            used_dmabuf,
+            mip_dirty_area_pct: report.mip_dirty_area_pct,
+            gpu_ms,
+        }
+    }
+}
+
+impl Drop for VulkanGlassEngine {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            std::mem::ManuallyDrop::drop(&mut self.wave_renderer);
+            std::mem::ManuallyDrop::drop(&mut self.overlay);
+            std::mem::ManuallyDrop::drop(&mut self.backdrop_blit);
+            std::mem::ManuallyDrop::drop(&mut self.glass_renderer);
+            std::mem::ManuallyDrop::drop(&mut self.mip_pyramid);
+            std::mem::ManuallyDrop::drop(&mut self.pipeline_cache);
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            self.device.destroy_buffer(self.readback_buf, None);
+            self.device.free_memory(self.readback_mem, None);
+            self.device.destroy_image_view(self.offscreen_view, None);
+            self.device.destroy_image(self.offscreen_image, None);
+            self.device.free_memory(self.offscreen_mem, None);
+            self.device.unmap_memory(self.mip_stage_mem);
+            self.device.destroy_buffer(self.mip_stage_buf, None);
+            self.device.free_memory(self.mip_stage_mem, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

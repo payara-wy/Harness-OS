@@ -1,0 +1,13 @@
+[package]
+name = "harness-glass-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Complete 21-component Liquid Glass UI & animation kit tailored for Wayland (z_glass_shell_v1 v3) + Vulkan 1.3"
+
+[dependencies]
+wayland-client.workspace = true
+harness-glass-protocol.workspace = true
+smithay-liquid-glass.workspace = true
+tiny-skia = "0.11"
+cosmic-text = "0.12"

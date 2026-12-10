@@ -1,0 +1,12 @@
+[package]
+name = "harness-glass-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wayland z_glass_shell_v1 wire protocol bindings (server & client) generated from glass_shell_v1.xml"
+
+[dependencies]
+wayland-server.workspace = true
+wayland-client.workspace = true
+wayland-scanner.workspace = true
+wayland-backend.workspace = true

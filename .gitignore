@@ -1,0 +1,6 @@
+/target/
+/build/
+*.spv
+*.vkcache
+assets/fonts/
+.DS_Store

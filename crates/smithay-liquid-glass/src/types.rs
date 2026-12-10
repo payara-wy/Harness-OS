@@ -1,0 +1,445 @@
+use bytemuck::{Pod, Zeroable};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlassId(pub u64);
+
+/// 液态玻璃材质模式（对齐物理光学双材质体系）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlassMaterial {
+    /// 通透水晶折射材质：真实弯曲底层背景，并按 `tint.a` (0.0..1.0) 混合覆盖色
+    #[default]
+    Clear,
+    /// 彩色实体透光玻璃（如强调按钮 Save / Delete / 语义主操作）：保留 3D 凸面内暗槽、高光边线与边缘透薄
+    Tinted,
+}
+
+/// 单个 SDF 液滴定义（相对主玻璃中心，逻辑/物理像素）
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlassDroplet {
+    pub dx: f32,
+    pub dy: f32,
+    pub radius: f32,
+    /// Smooth-minimum 融液半径（0 = 禁用/硬并集，> 0 = 液态拉伸融桥）
+    pub melt_k: f32,
+}
+
+/// 第二形变体（用于 Select 下拉颈部拉伸、Dropdown/Popover/Menu 倾泻、相邻按钮融液 Cohesion）
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlassMorphBlob {
+    pub dx: f32,
+    pub dy: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    /// Smooth-minimum 融液半径（0 = 无第二形变体）
+    pub melt_k: f32,
+    /// 颈部收缩中心 X（相对主玻璃中心）
+    pub neck_x: f32,
+    /// 颈部收缩半宽（> 0 时启用 `exp(0.2 - sqrt(n^2 + 0.04))` 液态细颈变窄效果）
+    pub neck_width: f32,
+}
+
+/// 逻辑层完整液态玻璃样式（覆盖全部 21 类组件：Button、ActionButton、Tabs、Badge、Slider、Switch、Select、Search、Input、Accordion、DateReel 等）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassStyle {
+    /// 四角独立圆角 [top_left, top_right, bottom_right, bottom_left]
+    pub corner_radii: [f32; 4],
+    /// 兼容快捷字段：若四圆角一致则等于 `corner_radii[0]`
+    pub corner_radius: f32,
+    /// 中心模糊 LOD（通透按钮为 0.35，磨砂面板为 2.2~3.0）
+    pub blur_lod: f32,
+    /// 边缘弯曲区模糊 LOD（按钮通常为 2.2）
+    pub blur_edge: f32,
+    /// 边缘强弯曲折射偏移（px）
+    pub refraction_px: f32,
+    /// 中心凸透镜放大倍率（Tabs / Slider / DateReel 常用 0.08..0.22）
+    pub magnification: f32,
+    pub rim_width_px: f32,
+    pub tint: [f32; 4],
+    pub saturation: f32,
+    pub luminance_roll_off: f32,
+    pub shadow_bleed_px: f32,
+    pub shadow_alpha: f32,
+    /// 材质类型：Clear（通透折射）或 Tinted（彩色透光）
+    pub material: GlassMaterial,
+    /// RGB 光学色散强度（参考值 0.12 -> 通道偏移 4.2%）
+    pub dispersion: f32,
+    /// 凸面穹顶斜角占短边比例（参考值 0.42）
+    pub bevel_ratio: f32,
+    /// 按压进度 [0.0..1.0]
+    pub press_amount: f32,
+    /// 静息磨砂覆盖度 [0.0..1.0]（Slider/Switch/Tabs 静息白胶囊 = 1.0，按下绽放水晶透镜 = 0.0）
+    pub frost_amount: f32,
+    /// 三层内暗槽强度倍率（1.0 = 标准按钮立体感，0.0 = 平面）
+    pub inner_shading: f32,
+    /// 边缘高光强度（参考值 0.58）
+    pub rim_intensity: f32,
+    /// 底部暖焦散强度（参考值 0.085）
+    pub caustic_strength: f32,
+    /// 按压点注入白光：[local_x, local_y, radius_px, strength]
+    pub press_light: [f32; 4],
+    /// 极细轮廓线：[r, g, b, width_px]（alpha 存在 `outline_alpha`）
+    pub outline_rgba: [f32; 4],
+    pub outline_width_px: f32,
+    /// 第二融合体（Select/Popover/Menu/Dropdown/Cohesion）
+    pub blob: GlassMorphBlob,
+    /// 最多 4 枚 SDF 融液水滴（ActionButton 箭头水滴、Input 清除水滴、Search 多层水滴链）
+    pub droplets: [GlassDroplet; 4],
+    /// 速度果冻拉伸与整体按压发光
+    pub stretch: [f32; 2],
+    pub glow_amount: f32,
+}
+
+impl Default for GlassStyle {
+    fn default() -> Self {
+        Self {
+            corner_radii: [20.0; 4],
+            corner_radius: 20.0,
+            blur_lod: 2.2,
+            blur_edge: 1.6,
+            refraction_px: 20.0,
+            magnification: 0.0,
+            rim_width_px: 24.0,
+            tint: [1.0, 1.0, 1.0, 0.14],
+            saturation: 1.18,
+            luminance_roll_off: 0.0,
+            shadow_bleed_px: 34.0,
+            shadow_alpha: 0.16,
+            material: GlassMaterial::Clear,
+            dispersion: 0.12,
+            bevel_ratio: 0.42,
+            press_amount: 0.0,
+            frost_amount: 0.0,
+            inner_shading: 1.0,
+            rim_intensity: 0.58,
+            caustic_strength: 0.085,
+            press_light: [0.0; 4],
+            outline_rgba: [0.0, 0.0, 0.0, 0.0],
+            outline_width_px: 0.0,
+            blob: GlassMorphBlob::default(),
+            droplets: [GlassDroplet::default(); 4],
+            stretch: [1.0, 1.0],
+            glow_amount: 0.0,
+        }
+    }
+}
+
+impl GlassStyle {
+    pub fn with_uniform_radius(mut self, r: f32) -> Self {
+        self.corner_radius = r;
+        self.corner_radii = [r; 4];
+        self
+    }
+
+    pub fn with_corners(mut self, tl: f32, tr: f32, br: f32, bl: f32) -> Self {
+        self.corner_radii = [tl, tr, br, bl];
+        self.corner_radius = tl.max(tr).max(br).max(bl);
+        self
+    }
+
+    /// 预设：水滴通透按钮（对齐 `liquidglass.onemorethink.dev` Clear Button）
+    pub fn crystal_clear_button(height: f32, tint_rgb: [f32; 3], tint_alpha: f32, press: f32) -> Self {
+        let scale = (height / 120.0).max(0.22);
+        let refract = (44.0 + (37.0 - 44.0) * press) * scale;
+        let r = height * 0.5;
+        Self {
+            corner_radii: [r; 4],
+            corner_radius: r,
+            blur_lod: 0.35,
+            blur_edge: 2.2,
+            refraction_px: refract,
+            magnification: 0.0,
+            rim_width_px: (50.4 + (62.0 - 50.4) * press) * scale,
+            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], tint_alpha],
+            saturation: 1.08,
+            luminance_roll_off: 0.0,
+            shadow_bleed_px: 42.0 * scale.max(0.55),
+            shadow_alpha: 0.13 * (0.62 + 0.38 * press),
+            material: GlassMaterial::Clear,
+            dispersion: 0.12,
+            bevel_ratio: 0.42,
+            press_amount: press,
+            frost_amount: 0.0,
+            inner_shading: 1.0,
+            rim_intensity: 0.58,
+            caustic_strength: 0.085,
+            ..Default::default()
+        }
+    }
+
+    /// 预设：彩色透光玻璃按钮（对齐 `liquidglass.onemorethink.dev` Tinted Button）
+    pub fn crystal_tinted_button(height: f32, color_rgb: [f32; 3], press: f32) -> Self {
+        let scale = (height / 120.0).max(0.22);
+        let r = height * 0.5;
+        Self {
+            corner_radii: [r; 4],
+            corner_radius: r,
+            blur_lod: 0.8,
+            blur_edge: 1.8,
+            refraction_px: 26.0 * scale,
+            magnification: 0.0,
+            rim_width_px: (50.4 + (62.0 - 50.4) * press) * scale,
+            tint: [color_rgb[0], color_rgb[1], color_rgb[2], 1.0],
+            saturation: 1.12,
+            luminance_roll_off: 0.0,
+            shadow_bleed_px: 42.0 * scale.max(0.55),
+            shadow_alpha: 0.16 * (0.65 + 0.35 * press),
+            material: GlassMaterial::Tinted,
+            dispersion: 0.10,
+            bevel_ratio: 0.42,
+            press_amount: press,
+            frost_amount: 0.0,
+            inner_shading: 1.0,
+            rim_intensity: 0.58,
+            caustic_strength: 0.085,
+            ..Default::default()
+        }
+    }
+
+    /// 预设：Slider / Switch / Tabs 的 `pressedLens` 动态形变材质（`frost_at_rest`: 1.0 = 静息白胶囊，按下变为通透放大水晶镜）
+    pub fn morphing_lens(height: f32, press: f32, frost_at_rest: f32, magnification: f32, light_mode: bool) -> Self {
+        let pc = press.clamp(0.0, 1.0);
+        let frost = (frost_at_rest * (1.0 - pc)).clamp(0.0, 1.0);
+        let clear = 1.0 - frost;
+        let scale = (height / 120.0).max(0.24);
+        let r = height * 0.5;
+        let tint_rgb = if light_mode { [1.0, 1.0, 1.0] } else { [0.95, 0.98, 1.0] };
+        Self {
+            corner_radii: [r; 4],
+            corner_radius: r,
+            // 按压态（frost → 0）透镜光学中心严格 0 模糊，确保折射放大文字（Tabs/Slider/Switch）锐利无糊；
+            // 随 frost 二次递增平滑过渡到静息态磨砂胶囊。
+            blur_lod: 2.8 * frost * frost,
+            blur_edge: 0.45 + 2.4 * frost,
+            refraction_px: (6.0 + (40.0 - 6.0) * pc) * scale * (0.08 + 0.92 * clear),
+            magnification: magnification * pc.max(0.25 * clear),
+            rim_width_px: (50.4 + (62.0 - 50.4) * pc) * scale,
+            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.04 + 0.90 * frost],
+            saturation: 1.12,
+            luminance_roll_off: 0.0,
+            shadow_bleed_px: 38.0 * scale.max(0.55),
+            shadow_alpha: 0.14 * (0.55 + 0.45 * pc) * (0.18 + 0.82 * clear),
+            material: GlassMaterial::Clear,
+            dispersion: 0.14 * clear,
+            bevel_ratio: 0.42 + 0.10 * pc,
+            press_amount: pc,
+            frost_amount: frost,
+            inner_shading: clear,
+            rim_intensity: 0.58 * (0.12 + 0.88 * clear),
+            caustic_strength: 0.09 * clear,
+            ..Default::default()
+        }
+    }
+
+    /// 预设：输入框 / 搜索框 / 卡片 / 弹窗的细腻磨砂通透玻璃（带轻微边缘微描边）
+    pub fn field_or_surface(radius: f32, tint_rgb: [f32; 3], tint_alpha: f32, blur: f32, light_mode: bool) -> Self {
+        Self {
+            corner_radii: [radius; 4],
+            corner_radius: radius,
+            blur_lod: blur,
+            blur_edge: (blur * 0.65).max(1.2),
+            refraction_px: 22.0,
+            magnification: 0.0,
+            rim_width_px: 28.0,
+            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], tint_alpha],
+            saturation: if light_mode { 1.15 } else { 1.24 },
+            luminance_roll_off: if light_mode { 0.0 } else { 0.14 },
+            shadow_bleed_px: if light_mode { 28.0 } else { 32.0 },
+            shadow_alpha: if light_mode { 0.12 } else { 0.26 },
+            material: GlassMaterial::Clear,
+            dispersion: 0.10,
+            bevel_ratio: 0.36,
+            press_amount: 0.0,
+            frost_amount: 0.0,
+            inner_shading: 0.65,
+            rim_intensity: 0.52,
+            caustic_strength: 0.06,
+            outline_rgba: if light_mode {
+                [0.0, 0.0, 0.0, 0.11]
+            } else {
+                [1.0, 1.0, 1.0, 0.16]
+            },
+            outline_width_px: 0.9,
+            ..Default::default()
+        }
+    }
+}
+
+/// 全屏液态色波转场参数（对应 `GlassSweep`）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweepWaveParams {
+    pub active: bool,
+    /// 0=top, 1=bottom, 2=left, 3=right, 4=center(radial ring)
+    pub origin_mode: u32,
+    /// 归一化/像素起点坐标
+    pub origin_px: [f32; 2],
+    /// 波峰推进进度 [0.0..1.0]
+    pub progress: f32,
+    /// 页面向起点倾斜聚集强度 [0.0..1.0]
+    pub lean: f32,
+    /// 4 色色波（从波尾到波前：deep, vivid, light, pale）
+    pub colors: [[f32; 4]; 4],
+}
+
+impl Default for SweepWaveParams {
+    fn default() -> Self {
+        Self {
+            active: false,
+            origin_mode: 0,
+            origin_px: [720.0, 0.0],
+            progress: 0.0,
+            lean: 0.0,
+            colors: [
+                [0.09, 0.25, 0.78, 1.0], // deep cobalt
+                [0.14, 0.58, 0.96, 1.0], // vivid azure
+                [0.44, 0.84, 0.98, 1.0], // light glacier cyan
+                [0.92, 0.98, 1.00, 1.0], // pale crystal foam
+            ],
+        }
+    }
+}
+
+/// GPU SSBO 实例结构，必须与 shaders/liquid_glass.vert 中的 std430 布局严格一致（256 字节 = 16 x vec4）
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GlassInstance {
+    /// [0] [x, y, width, height] (物理像素)
+    pub rect: [f32; 4],
+    /// [1] [r_tl, r_tr, r_br, r_bl] (四角独立圆角)
+    pub radii: [f32; 4],
+    /// [2] [blur_center, blur_edge, refraction_px, magnification]
+    pub params: [f32; 4],
+    /// [3] [r, g, b, a]
+    pub tint: [f32; 4],
+    /// [4] [saturation, luminance_roll_off, shadow_bleed_px, shadow_alpha]
+    pub extra: [f32; 4],
+    /// [5] [material_mode (0=clear, 1=tinted), dispersion, bevel_ratio, press_amount]
+    pub optics: [f32; 4],
+    /// [6] [frost_amount, inner_shading, rim_intensity, caustic_strength]
+    pub surface_fx: [f32; 4],
+    /// [7] [press_light_local_x, press_light_local_y, press_light_radius_px, press_light_strength]
+    pub light: [f32; 4],
+    /// [8] [blob_dx, blob_dy, blob_half_w, blob_half_h]
+    pub blob_rect: [f32; 4],
+    /// [9] [blob_radius, blob_melt_k, neck_x, neck_width]
+    pub blob_params: [f32; 4],
+    /// [10..13] 4 枚 SDF 融液水滴 [dx, dy, radius, melt_k]
+    pub drops: [[f32; 4]; 4],
+    /// [14] [outline_r, outline_g, outline_b, outline_alpha]
+    pub outline_rgba: [f32; 4],
+    /// [15] [outline_width_px, stretch_x, stretch_y, glow_amount]
+    pub misc: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GlassInstance>() == 256);
+
+impl GlassInstance {
+    pub fn from_rect_and_style(rect: [f32; 4], style: GlassStyle) -> Self {
+        let mode = match style.material {
+            GlassMaterial::Clear => 0.0,
+            GlassMaterial::Tinted => 1.0,
+        };
+        // 若调用方仅修改了 corner_radius 而未更新 corner_radii，自动同步
+        let radii = if style.corner_radii == [20.0; 4] && (style.corner_radius - 20.0).abs() > 1e-4 {
+            [style.corner_radius; 4]
+        } else {
+            style.corner_radii
+        };
+        let drops = style
+            .droplets
+            .map(|d| [d.dx, d.dy, d.radius, d.melt_k]);
+        Self {
+            rect,
+            radii,
+            params: [
+                style.blur_lod,
+                style.blur_edge,
+                style.refraction_px,
+                style.magnification,
+            ],
+            tint: style.tint,
+            extra: [
+                style.saturation,
+                style.luminance_roll_off,
+                style.shadow_bleed_px,
+                style.shadow_alpha,
+            ],
+            optics: [
+                mode,
+                style.dispersion,
+                style.bevel_ratio,
+                style.press_amount,
+            ],
+            surface_fx: [
+                style.frost_amount,
+                style.inner_shading,
+                style.rim_intensity,
+                style.caustic_strength,
+            ],
+            light: style.press_light,
+            blob_rect: [
+                style.blob.dx,
+                style.blob.dy,
+                style.blob.width * 0.5,
+                style.blob.height * 0.5,
+            ],
+            blob_params: [
+                style.blob.radius,
+                style.blob.melt_k,
+                style.blob.neck_x,
+                style.blob.neck_width,
+            ],
+            drops,
+            outline_rgba: style.outline_rgba,
+            misc: [
+                style.outline_width_px,
+                style.stretch[0].max(0.2),
+                style.stretch[1].max(0.2),
+                style.glow_amount,
+            ],
+        }
+    }
+
+    /// 返回包含全部水滴、第二融合体、外扩双层阴影与折射采样边界的物理包围盒 [x, y, width, height]
+    pub fn expanded_bounds(&self) -> [f32; 4] {
+        let cx = self.rect[0] + self.rect[2] * 0.5;
+        let cy = self.rect[1] + self.rect[3] * 0.5;
+        let mut min_x = -self.rect[2] * 0.5;
+        let mut min_y = -self.rect[3] * 0.5;
+        let mut max_x = self.rect[2] * 0.5;
+        let mut max_y = self.rect[3] * 0.5;
+
+        if self.blob_params[1] > 0.0 && self.blob_rect[2] > 0.0 && self.blob_rect[3] > 0.0 {
+            let pad = self.blob_params[1] * 0.5;
+            min_x = min_x.min(self.blob_rect[0] - self.blob_rect[2] - pad);
+            min_y = min_y.min(self.blob_rect[1] - self.blob_rect[3] - pad);
+            max_x = max_x.max(self.blob_rect[0] + self.blob_rect[2] + pad);
+            max_y = max_y.max(self.blob_rect[1] + self.blob_rect[3] + pad);
+        }
+
+        for d in &self.drops {
+            if d[2] > 0.0 {
+                let r = d[2] + d[3] * 0.5;
+                min_x = min_x.min(d[0] - r);
+                min_y = min_y.min(d[1] - r);
+                max_x = max_x.max(d[0] + r);
+                max_y = max_y.max(d[1] + r);
+            }
+        }
+
+        let sx = self.misc[1].max(1.0);
+        let sy = self.misc[2].max(1.0);
+        min_x *= sx;
+        max_x *= sx;
+        min_y *= sy;
+        max_y *= sy;
+
+        let bleed = self.extra[2].max(self.params[2]).max(2.0) + 4.0;
+        let bottom_extra = (self.extra[2] * 0.65).max(8.0);
+        let x0 = cx + min_x - bleed;
+        let y0 = cy + min_y - bleed;
+        let x1 = cx + max_x + bleed;
+        let y1 = cy + max_y + bleed + bottom_extra;
+        [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+    }
+}

@@ -1,0 +1,284 @@
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+
+use crate::mip_pyramid::BackdropMipPyramid;
+use crate::types::SweepWaveParams;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct WavePush {
+    screen_size: [f32; 2],
+    origin_px: [f32; 2],
+    progress: f32,
+    lean: f32,
+    origin_mode: u32,
+    mip_lod_bias: f32,
+    color0: [f32; 4],
+    color1: [f32; 4],
+    color2: [f32; 4],
+    color3: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<WavePush>() == 96);
+
+/// 全屏四色液态折射波渲染器（Vulkan 1.3 Dynamic Rendering，复用 `BackdropMipPyramid`）
+pub struct WaveSweepRenderer {
+    device: ash::Device,
+    mip_lod_bias: f32,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_set: vk::DescriptorSet,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+}
+
+impl WaveSweepRenderer {
+    /// 创建全屏四色液态折射波渲染器。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `device` 有效且启用了 Vulkan 1.3 Dynamic Rendering，
+    /// `backdrop` 存活时间长于渲染器且在销毁前已完成 GPU 同步，`vert_spv` / `frag_spv` 为合法 SPIR-V 字节码。
+    pub unsafe fn new(
+        device: ash::Device,
+        color_format: vk::Format,
+        backdrop: &BackdropMipPyramid,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+    ) -> Result<Self, vk::Result> {
+        Self::new_with_cache(
+            device,
+            color_format,
+            backdrop,
+            vert_spv,
+            frag_spv,
+            vk::PipelineCache::null(),
+        )
+    }
+
+    /// 创建全屏四色液态折射波渲染器（复用持久化 `VkPipelineCache`）。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `device` 有效且启用了 Vulkan 1.3 Dynamic Rendering，
+    /// `backdrop` 存活时间长于渲染器且在销毁前已完成 GPU 同步，`vert_spv` / `frag_spv` 为合法 SPIR-V 字节码。
+    pub unsafe fn new_with_cache(
+        device: ash::Device,
+        color_format: vk::Format,
+        backdrop: &BackdropMipPyramid,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+        pipeline_cache: vk::PipelineCache,
+    ) -> Result<Self, vk::Result> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let descriptor_set_layout = device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )?;
+
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        }];
+        let descriptor_pool = device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .pool_sizes(&pool_sizes)
+                .max_sets(1),
+            None,
+        )?;
+
+        let descriptor_set = device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(descriptor_pool)
+                .set_layouts(std::slice::from_ref(&descriptor_set_layout)),
+        )?[0];
+
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(backdrop.sampler)
+            .image_view(backdrop.full_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)],
+            &[],
+        );
+
+        let push_range = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(std::mem::size_of::<WavePush>() as u32)];
+        let pipeline_layout = device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(std::slice::from_ref(&descriptor_set_layout))
+                .push_constant_ranges(&push_range),
+            None,
+        )?;
+
+        let vert_module =
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vert_spv), None)?;
+        let frag_module =
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(frag_spv), None)?;
+
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_module)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(entry),
+        ];
+
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachment);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let color_formats = [color_format];
+        let mut rendering_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+
+        let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .layout(pipeline_layout);
+
+        let pipeline = device
+            .create_graphics_pipelines(pipeline_cache, &[gp_info], None)
+            .map_err(|(_, e)| e)?[0];
+
+        Ok(Self {
+            device,
+            mip_lod_bias: 0.0,
+            descriptor_set_layout,
+            descriptor_pool,
+            descriptor_set,
+            pipeline_layout,
+            pipeline,
+            vert_module,
+            frag_module,
+        })
+    }
+
+    /// 配置 Backdrop Mip LOD 偏移（`MipScale::Full` = `0.0`，`MipScale::Half` = `-1.0`）
+    pub fn set_mip_lod_bias(&mut self, bias: f32) {
+        self.mip_lod_bias = bias;
+    }
+
+    /// 输出分辨率变更并重建 `BackdropMipPyramid` 后重新绑定背景纹理描述符。
+    ///
+    /// # Safety
+    /// 调用前必须确保 GPU 不再引用当前 `descriptor_set`（例如已完成上一帧 Fence 同步）。
+    pub unsafe fn rebind_backdrop(&self, backdrop: &BackdropMipPyramid) {
+        let img_info = [vk::DescriptorImageInfo::default()
+            .sampler(backdrop.sampler)
+            .image_view(backdrop.full_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        self.device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)],
+            &[],
+        );
+    }
+
+    /// 在已开启的 Vulkan 1.3 Dynamic Rendering 内录制全屏色波绘制命令。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `cmd` 处于已开启的 `cmd_begin_rendering` 录制状态且关联的 `BackdropMipPyramid` 处于 `SHADER_READ_ONLY_OPTIMAL` 布局。
+    pub unsafe fn record_draw(
+        &self,
+        cmd: vk::CommandBuffer,
+        screen_width: f32,
+        screen_height: f32,
+        params: &SweepWaveParams,
+    ) {
+        if !params.active {
+            return;
+        }
+        self.device
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+        self.device.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.pipeline_layout,
+            0,
+            &[self.descriptor_set],
+            &[],
+        );
+        let pc = WavePush {
+            screen_size: [screen_width, screen_height],
+            origin_px: params.origin_px,
+            progress: params.progress,
+            lean: params.lean,
+            origin_mode: params.origin_mode,
+            mip_lod_bias: self.mip_lod_bias,
+            color0: params.colors[0],
+            color1: params.colors[1],
+            color2: params.colors[2],
+            color3: params.colors[3],
+        };
+        self.device.cmd_push_constants(
+            cmd,
+            self.pipeline_layout,
+            vk::ShaderStageFlags::FRAGMENT,
+            0,
+            bytemuck::bytes_of(&pc),
+        );
+        self.device.cmd_draw(cmd, 3, 1, 0, 0);
+    }
+}
+
+impl Drop for WaveSweepRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device.destroy_shader_module(self.vert_module, None);
+            self.device.destroy_shader_module(self.frag_module, None);
+            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+        }
+    }
+}

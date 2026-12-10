@@ -1,0 +1,575 @@
+//! Native Wayland `zwp_linux_dmabuf_v1` → Vulkan 1.3 Zero-Copy External Memory Importer
+//!
+//! - 在真机 GPU（AMD / Intel / NVIDIA / ARM Mali / Adreno / Broadcom VideoCore / Apple Silicon）上，
+//!   通过 `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`（可选 `VK_EXT_image_drm_format_modifier`）
+//!   将 Wayland 客户端提交的 DMA-BUF FD 零拷贝导入为 `vk::Image` + `vk::ImageView`，彻底消除 CPU 像素拷贝与 PCIe 上传！
+//! - 在虚拟机 / `llvmpipe` / `--dmabuf off` 环境下自动平滑回退到池化 `wl_shm` 零分配路径。
+//! - 100% 跨架构可移植（`x86_64` 与 `aarch64` 均使用标准 POSIX `fcntl(F_DUPFD_CLOEXEC)` / `OwnedFd`）。
+
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+
+use ash::vk;
+use thiserror::Error;
+
+use crate::vulkan_engine::find_memory_type;
+
+/// 标准 DRM FourCC 格式码（与 `<drm/drm_fourcc.h>` 1:1 对齐，x86_64 / aarch64 通用小端 FourCC）
+pub const DRM_FORMAT_ARGB8888: u32 = fourcc(b'A', b'R', b'2', b'4');
+pub const DRM_FORMAT_XRGB8888: u32 = fourcc(b'X', b'R', b'2', b'4');
+pub const DRM_FORMAT_ABGR8888: u32 = fourcc(b'A', b'B', b'2', b'4');
+pub const DRM_FORMAT_XBGR8888: u32 = fourcc(b'X', b'B', b'2', b'4');
+
+/// DRM Format Modifiers
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// 合成器通过 `zwp_linux_dmabuf_v1` 向客户端广播的受支持 `(fourcc, modifier)` 组合表
+pub const ADVERTISED_DMABUF_FORMATS: &[(u32, u64)] = &[
+    (DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+    (DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+    (DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR),
+    (DRM_FORMAT_XBGR8888, DRM_FORMAT_MOD_LINEAR),
+];
+
+#[inline]
+pub const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+}
+
+/// 将 Linux DRM FourCC 映射为对应的 Vulkan 图像格式
+pub const fn drm_fourcc_to_vk_format(drm_format: u32) -> Option<vk::Format> {
+    match drm_format {
+        DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 => Some(vk::Format::B8G8R8A8_UNORM),
+        DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888 => Some(vk::Format::R8G8B8A8_UNORM),
+        _ => None,
+    }
+}
+
+/// Wayland `zwp_linux_buffer_params_v1.add` 收集到的单个 DMA-BUF 内存平面
+#[derive(Debug)]
+pub struct DmaBufPlane {
+    pub fd: OwnedFd,
+    pub plane_idx: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub modifier: u64,
+}
+
+/// 绑定在 Wayland `wl_buffer` 上的零拷贝 DMA-BUF 元数据与文件描述符集合
+#[derive(Debug)]
+pub struct DmaBufBufferData {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub flags: u32,
+    pub planes: Vec<DmaBufPlane>,
+}
+
+impl DmaBufBufferData {
+    pub fn vk_format(&self) -> Option<vk::Format> {
+        drm_fourcc_to_vk_format(self.format)
+    }
+
+    pub fn primary_modifier(&self) -> u64 {
+        self.planes
+            .first()
+            .map(|p| p.modifier)
+            .unwrap_or(DRM_FORMAT_MOD_INVALID)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DmaBufImportError {
+    #[error("DMA-BUF extension not enabled on current Vulkan device")]
+    UnsupportedDevice,
+    #[error("Unsupported DRM FourCC format: 0x{0:08x}")]
+    UnsupportedFormat(u32),
+    #[error("DMA-BUF buffer has no planes or invalid dimensions ({0}x{1})")]
+    InvalidBuffer(u32, u32),
+    #[error("Failed to duplicate DMA-BUF fd: {0}")]
+    FdDup(#[from] std::io::Error),
+    #[error("No compatible Vulkan memory type for imported DMA-BUF fd")]
+    NoCompatibleMemoryType,
+    #[error("Vulkan error during DMA-BUF import: {0}")]
+    Vk(#[from] vk::Result),
+}
+
+/// 成功通过 `VK_EXT_external_memory_dma_buf`（或 `VK_KHR_external_memory_fd` `OPAQUE_FD`）零拷贝导入至 Vulkan 的图像句柄
+pub struct ImportedDmaBufImage {
+    device: ash::Device,
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+    pub handle_type: vk::ExternalMemoryHandleTypeFlags,
+}
+
+impl Drop for ImportedDmaBufImage {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image_view(self.view, None);
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// 检测 FD 是否为 Linux 内核真实 `dma_buf` 句柄（`/proc/self/fd/<fd>` 指向 `anon_inode:dmabuf` 或 `dmabuf:`）。
+/// - 真机 GPU（GBM / DRM / Vulkan `DMA_BUF_EXT` / `/dev/udmabuf`）恒返回 `true` → 严格走 `DMA_BUF_EXT`。
+/// - 无 `/dev/udmabuf` 容器的 `llvmpipe` `OPAQUE_FD` 导出的是 `/memfd:...`（内含驱动私有 4096B 头）→ 返回 `false`，
+///   必须优先走 `OPAQUE_FD` 导入才能与导出端字节布局 1:1 对齐！
+fn is_kernel_dmabuf_fd(fd: &OwnedFd) -> bool {
+    let link_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    match std::fs::read_link(&link_path) {
+        Ok(target) => target.to_string_lossy().contains("dmabuf"),
+        Err(_) => true,
+    }
+}
+
+/// 将 Wayland `zwp_linux_dmabuf_v1` 缓冲区零拷贝导入为可采样的 Vulkan `vk::Image` + `vk::ImageView`。
+///
+/// - 若 FD 为真实内核 `dma-buf`，优先使用真机标准 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`；
+/// - 若 FD 为无 `/dev/udmabuf` 容器下 `llvmpipe` 导出的 `OPAQUE_FD` (`memfd`)，优先使用 `OPAQUE_FD`
+///   以保持导出/导入端内存头偏移完全一致，并在 `ImportedDmaBufImage::handle_type` 中精确上报所用句柄类型。
+///
+/// # Safety
+/// - `instance`、`phys_dev` 与 `device` 必须为同一有效 Vulkan 1.3 设备；
+/// - 设备必须已启用 `VK_KHR_external_memory_fd` 与 `VK_EXT_external_memory_dma_buf`；
+/// - 若 `has_drm_modifiers` 为 `true`，设备必须已启用 `VK_EXT_image_drm_format_modifier`。
+pub unsafe fn import_dmabuf_to_vulkan(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    has_drm_modifiers: bool,
+    dmabuf: &DmaBufBufferData,
+) -> Result<ImportedDmaBufImage, DmaBufImportError> {
+    let Some(first_plane) = dmabuf.planes.first() else {
+        return Err(DmaBufImportError::InvalidBuffer(dmabuf.width, dmabuf.height));
+    };
+
+    let (primary, primary_mods, fallback, fallback_mods) = if is_kernel_dmabuf_fd(&first_plane.fd) {
+        (
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            has_drm_modifiers,
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+            false,
+        )
+    } else {
+        (
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+            false,
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            has_drm_modifiers,
+        )
+    };
+
+    match import_external_fd_with_type(
+        instance,
+        phys_dev,
+        device,
+        primary_mods,
+        dmabuf,
+        primary,
+    ) {
+        Ok(img) => Ok(img),
+        Err(primary_err) => import_external_fd_with_type(
+            instance,
+            phys_dev,
+            device,
+            fallback_mods,
+            dmabuf,
+            fallback,
+        )
+        .map_err(|_| primary_err),
+    }
+}
+
+unsafe fn import_external_fd_with_type(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    has_drm_modifiers: bool,
+    dmabuf: &DmaBufBufferData,
+    handle_type: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<ImportedDmaBufImage, DmaBufImportError> {
+    if dmabuf.width == 0 || dmabuf.height == 0 || dmabuf.planes.is_empty() {
+        return Err(DmaBufImportError::InvalidBuffer(dmabuf.width, dmabuf.height));
+    }
+    let vk_format = dmabuf
+        .vk_format()
+        .ok_or(DmaBufImportError::UnsupportedFormat(dmabuf.format))?;
+
+    let modifier = dmabuf.primary_modifier();
+    let use_explicit_mod = handle_type == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+        && has_drm_modifiers
+        && modifier != DRM_FORMAT_MOD_INVALID;
+
+    let plane_layouts: Vec<vk::SubresourceLayout> = dmabuf
+        .planes
+        .iter()
+        .map(|p| vk::SubresourceLayout {
+            offset: p.offset as vk::DeviceSize,
+            size: 0,
+            row_pitch: p.stride as vk::DeviceSize,
+            array_pitch: 0,
+            depth_pitch: 0,
+        })
+        .collect();
+
+    let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
+
+    let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .plane_layouts(&plane_layouts);
+
+    let mut img_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width: dmabuf.width,
+            height: dmabuf.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(if use_explicit_mod {
+            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+        } else {
+            vk::ImageTiling::LINEAR
+        })
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::PREINITIALIZED)
+        .push_next(&mut ext_img_info);
+
+    if use_explicit_mod {
+        img_info = img_info.push_next(&mut drm_mod_info);
+    }
+
+    let image = device.create_image(&img_info, None)?;
+
+    // 复制一份 OwnedFd 供 Vulkan 接管（Vulkan 规范规定 vkAllocateMemory 成功导入 FD 后所有权转移给驱动）
+    let dup_fd = dmabuf.planes[0].fd.try_clone()?;
+    let mem_reqs = device.get_image_memory_requirements(image);
+    let mem_props = instance.get_physical_device_memory_properties(phys_dev);
+
+    // 规范要求：仅非不透明外部句柄（DMA_BUF_EXT）需调用 vkGetMemoryFdPropertiesKHR；OPAQUE_FD 直接使用 mem_reqs
+    let type_bits = if handle_type == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT {
+        let ext_mem_fd = ash::khr::external_memory_fd::Device::new(instance, device);
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        if let Err(err) = ext_mem_fd.get_memory_fd_properties(
+            handle_type,
+            dup_fd.as_raw_fd(),
+            &mut fd_props,
+        ) {
+            device.destroy_image(image, None);
+            return Err(DmaBufImportError::Vk(err));
+        }
+        mem_reqs.memory_type_bits & fd_props.memory_type_bits
+    } else {
+        mem_reqs.memory_type_bits
+    };
+
+    let Some(mem_type) = find_memory_type(&mem_props, type_bits, vk::MemoryPropertyFlags::empty())
+    else {
+        device.destroy_image(image, None);
+        return Err(DmaBufImportError::NoCompatibleMemoryType);
+    };
+
+    let raw_fd = dup_fd.into_raw_fd();
+    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(handle_type)
+        .fd(raw_fd);
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(mem_reqs.size)
+        .memory_type_index(mem_type)
+        .push_next(&mut import_info)
+        .push_next(&mut dedicated_info);
+
+    let memory = match device.allocate_memory(&alloc_info, None) {
+        Ok(m) => m,
+        Err(err) => {
+            // 仅在 allocate_memory 失败时，调用方仍保留 raw_fd 所有权，需安全关闭防泄漏
+            drop(OwnedFd::from_raw_fd(raw_fd));
+            device.destroy_image(image, None);
+            return Err(DmaBufImportError::Vk(err));
+        }
+    };
+
+    if let Err(err) = device.bind_image_memory(image, memory, 0) {
+        device.free_memory(memory, None);
+        device.destroy_image(image, None);
+        return Err(DmaBufImportError::Vk(err));
+    }
+
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(vk_format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = match device.create_image_view(&view_info, None) {
+        Ok(v) => v,
+        Err(err) => {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+            return Err(DmaBufImportError::Vk(err));
+        }
+    };
+
+    Ok(ImportedDmaBufImage {
+        device: device.clone(),
+        image,
+        memory,
+        view,
+        width: dmabuf.width,
+        height: dmabuf.height,
+        format: vk_format,
+        handle_type,
+    })
+}
+
+/// 真实 Vulkan 外部内存导出缓冲区（支持真机 `DMA_BUF_EXT` 与无 `/dev/udmabuf` 容器的 `OPAQUE_FD` 共享 `memfd`）
+pub struct ExportedVulkanDmaBuf {
+    device: ash::Device,
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub modifier: u64,
+    pub handle_type: vk::ExternalMemoryHandleTypeFlags,
+}
+
+impl ExportedVulkanDmaBuf {
+    /// 复制出独立 `OwnedFd` 与完整 `DmaBufBufferData`（可直接提交给 `zwp_linux_dmabuf_v1` 或 `import_dmabuf_to_vulkan`）
+    pub fn to_dmabuf_data(&self) -> Result<DmaBufBufferData, DmaBufImportError> {
+        let dup = self.fd.try_clone()?;
+        Ok(DmaBufBufferData {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            flags: 0,
+            planes: vec![DmaBufPlane {
+                fd: dup,
+                plane_idx: 0,
+                offset: self.offset,
+                stride: self.stride,
+                modifier: self.modifier,
+            }],
+        })
+    }
+}
+
+impl Drop for ExportedVulkanDmaBuf {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// 在真实 Vulkan 1.3 设备上分配可导出外部内存图像、写入 `bgra_pixels` 并通过 `vkGetMemoryFdKHR` 导出真实 Linux FD。
+/// 优先尝试真机 `DMA_BUF_EXT`；若当前容器无 `/dev/udmabuf` 导致 `DMA_BUF_EXT` 分配失败，则自动回退 `OPAQUE_FD` (`memfd`)。
+///
+/// # Safety
+/// - `instance`、`phys_dev` 与 `device` 必须启用 `VK_KHR_external_memory_fd` 与 `VK_EXT_external_memory_dma_buf`；
+/// - `bgra_pixels.len()` 必须等于 `width * height * 4`。
+pub unsafe fn export_bgra_to_dmabuf(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    width: u32,
+    height: u32,
+    bgra_pixels: &[u8],
+) -> Result<ExportedVulkanDmaBuf, DmaBufImportError> {
+    match export_bgra_with_handle_type(
+        instance,
+        phys_dev,
+        device,
+        width,
+        height,
+        bgra_pixels,
+        vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+    ) {
+        Ok(exp) => Ok(exp),
+        Err(_) => export_bgra_with_handle_type(
+            instance,
+            phys_dev,
+            device,
+            width,
+            height,
+            bgra_pixels,
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+        ),
+    }
+}
+
+unsafe fn export_bgra_with_handle_type(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    device: &ash::Device,
+    width: u32,
+    height: u32,
+    bgra_pixels: &[u8],
+    handle_type: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<ExportedVulkanDmaBuf, DmaBufImportError> {
+    if width == 0 || height == 0 || bgra_pixels.len() != (width as usize * height as usize * 4) {
+        return Err(DmaBufImportError::InvalidBuffer(width, height));
+    }
+
+    let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
+    let img_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::B8G8R8A8_UNORM)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::PREINITIALIZED)
+        .push_next(&mut ext_img_info);
+
+    let image = device.create_image(&img_info, None)?;
+    let layout = device.get_image_subresource_layout(
+        image,
+        vk::ImageSubresource {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            array_layer: 0,
+        },
+    );
+    let mem_reqs = device.get_image_memory_requirements(image);
+    let mem_props = instance.get_physical_device_memory_properties(phys_dev);
+    let Some(mem_type) = find_memory_type(
+        &mem_props,
+        mem_reqs.memory_type_bits,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    ) else {
+        device.destroy_image(image, None);
+        return Err(DmaBufImportError::NoCompatibleMemoryType);
+    };
+
+    let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(mem_reqs.size)
+        .memory_type_index(mem_type)
+        .push_next(&mut export_info)
+        .push_next(&mut dedicated_info);
+    let memory = match device.allocate_memory(&alloc_info, None) {
+        Ok(m) => m,
+        Err(err) => {
+            device.destroy_image(image, None);
+            return Err(DmaBufImportError::Vk(err));
+        }
+    };
+    if let Err(err) = device.bind_image_memory(image, memory, 0) {
+        device.free_memory(memory, None);
+        device.destroy_image(image, None);
+        return Err(DmaBufImportError::Vk(err));
+    }
+
+    // 按硬件真实 row_pitch 写入 BGRA8 像素数据
+    let ptr = match device.map_memory(memory, 0, mem_reqs.size, vk::MemoryMapFlags::empty()) {
+        Ok(p) => p as *mut u8,
+        Err(err) => {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+            return Err(DmaBufImportError::Vk(err));
+        }
+    };
+    let row_bytes = (width as usize) * 4;
+    let pitch = layout.row_pitch as usize;
+    let base_off = layout.offset as usize;
+    for y in 0..height as usize {
+        let src_off = y * row_bytes;
+        let dst_off = base_off + y * pitch;
+        std::ptr::copy_nonoverlapping(
+            bgra_pixels.as_ptr().add(src_off),
+            ptr.add(dst_off),
+            row_bytes,
+        );
+    }
+    device.unmap_memory(memory);
+
+    let ext_mem_fd = ash::khr::external_memory_fd::Device::new(instance, device);
+    let get_fd_info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(handle_type);
+    let raw_fd = match ext_mem_fd.get_memory_fd(&get_fd_info) {
+        Ok(fd) => fd,
+        Err(err) => {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+            return Err(DmaBufImportError::Vk(err));
+        }
+    };
+
+    Ok(ExportedVulkanDmaBuf {
+        device: device.clone(),
+        image,
+        memory,
+        fd: OwnedFd::from_raw_fd(raw_fd),
+        width,
+        height,
+        offset: layout.offset as u32,
+        stride: layout.row_pitch as u32,
+        format: DRM_FORMAT_ARGB8888,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+        handle_type,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_fourcc_mapping_supports_argb_xrgb_abgr_xbgr_and_rejects_unknown() {
+        assert_eq!(
+            drm_fourcc_to_vk_format(DRM_FORMAT_ARGB8888),
+            Some(vk::Format::B8G8R8A8_UNORM)
+        );
+        assert_eq!(
+            drm_fourcc_to_vk_format(DRM_FORMAT_XRGB8888),
+            Some(vk::Format::B8G8R8A8_UNORM)
+        );
+        assert_eq!(
+            drm_fourcc_to_vk_format(DRM_FORMAT_ABGR8888),
+            Some(vk::Format::R8G8B8A8_UNORM)
+        );
+        assert_eq!(
+            drm_fourcc_to_vk_format(DRM_FORMAT_XBGR8888),
+            Some(vk::Format::R8G8B8A8_UNORM)
+        );
+        assert_eq!(drm_fourcc_to_vk_format(fourcc(b'N', b'V', b'1', b'2')), None);
+    }
+
+    #[test]
+    fn dmabuf_modifier_table_covers_linear_and_argb8888() {
+        assert!(ADVERTISED_DMABUF_FORMATS
+            .contains(&(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)));
+        assert!(ADVERTISED_DMABUF_FORMATS
+            .contains(&(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)));
+    }
+}

@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="glass_shell_v1">
+  <copyright>
+    MIT OR Apache-2.0
+    Atomic liquid glass geometry, metaball morph, and sweep wave protocol for Wayland surfaces.
+  </copyright>
+
+  <interface name="z_glass_shell_v1" version="3">
+    <description summary="Factory for attaching liquid glass panels to wl_surfaces">
+      Allows a trusted shell client to declare full physical liquid glass controls
+      (clear/tinted, SDF droplets, liquid necks, lens magnification, and wave sweeps)
+      composited directly over the shared Vulkan backdrop on wl_surface.commit.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="get_glass_surface">
+      <arg name="id" type="new_id" interface="z_glass_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="z_glass_surface_v1" version="3">
+    <description summary="Double-buffered liquid glass panel list for a wl_surface">
+      Pending panels and wave parameters are staged via clear_panels / add_panel /
+      set_last_* / add_last_droplet / set_sweep_wave and applied atomically on
+      the next wl_surface.commit. Every request stays well under WL_CLOSURE_MAX_ARGS (20).
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="clear_panels">
+      <description summary="Clear pending panels and sweep wave for the next commit"/>
+    </request>
+
+    <request name="add_panel">
+      <description summary="Append a liquid glass panel in surface-local logical px"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+      <arg name="corner_radius" type="fixed"/>
+      <arg name="blur_lod" type="fixed"/>
+      <arg name="refraction_px" type="fixed"/>
+      <arg name="rim_width_px" type="fixed"/>
+      <arg name="tint_rgba8" type="uint" summary="Packed 0xRRGGBBAA"/>
+      <arg name="saturation" type="fixed"/>
+      <arg name="luminance_roll_off" type="fixed"/>
+      <arg name="shadow_bleed_px" type="fixed"/>
+      <arg name="shadow_alpha" type="fixed"/>
+    </request>
+
+    <request name="set_last_optics" since="2">
+      <description summary="Attach physical crystal optics and press light to the most recently appended pending panel"/>
+      <arg name="material_mode" type="uint" summary="0 = clear refracting crystal, 1 = tinted solid glass"/>
+      <arg name="dispersion" type="fixed"/>
+      <arg name="bevel_ratio" type="fixed"/>
+      <arg name="press_amount" type="fixed"/>
+      <arg name="light_x" type="fixed"/>
+      <arg name="light_y" type="fixed"/>
+      <arg name="light_radius" type="fixed"/>
+      <arg name="light_strength" type="fixed"/>
+    </request>
+
+    <request name="set_last_corners" since="3">
+      <description summary="Set independent per-corner radii [tl, tr, br, bl] for the last panel"/>
+      <arg name="r_tl" type="fixed"/>
+      <arg name="r_tr" type="fixed"/>
+      <arg name="r_br" type="fixed"/>
+      <arg name="r_bl" type="fixed"/>
+    </request>
+
+    <request name="set_last_lens" since="3">
+      <description summary="Set lens magnification, frost, edge blur, inner shading, rim, caustic, and outline on the last panel"/>
+      <arg name="blur_edge" type="fixed"/>
+      <arg name="magnification" type="fixed"/>
+      <arg name="frost_amount" type="fixed"/>
+      <arg name="inner_shading" type="fixed"/>
+      <arg name="rim_intensity" type="fixed"/>
+      <arg name="caustic_strength" type="fixed"/>
+      <arg name="outline_rgba8" type="uint"/>
+      <arg name="outline_width_px" type="fixed"/>
+    </request>
+
+    <request name="set_last_blob" since="3">
+      <description summary="Attach a secondary SDF-melted box (Select/Popover/Menu/Dropdown/Cohesion neck) to the last panel"/>
+      <arg name="dx" type="fixed"/>
+      <arg name="dy" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+      <arg name="melt_k" type="fixed"/>
+      <arg name="neck_x" type="fixed"/>
+      <arg name="neck_width" type="fixed"/>
+    </request>
+
+    <request name="add_last_droplet" since="3">
+      <description summary="Attach up to 4 SDF-melted circular droplets (ActionButton, Input clear, Search layers) to the last panel"/>
+      <arg name="dx" type="fixed"/>
+      <arg name="dy" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+      <arg name="melt_k" type="fixed"/>
+    </request>
+
+    <request name="set_last_motion" since="3">
+      <description summary="Set jelly velocity stretch and ambient press glow on the last panel"/>
+      <arg name="stretch_x" type="fixed"/>
+      <arg name="stretch_y" type="fixed"/>
+      <arg name="glow_amount" type="fixed"/>
+    </request>
+
+    <request name="set_sweep_wave" since="3">
+      <description summary="Configure a full-screen 4-color refractive distortion wave transition (GlassSweep)"/>
+      <arg name="active" type="uint"/>
+      <arg name="origin_mode" type="uint" summary="0=top, 1=bottom, 2=left, 3=right, 4=center"/>
+      <arg name="origin_x" type="fixed"/>
+      <arg name="origin_y" type="fixed"/>
+      <arg name="progress" type="fixed"/>
+      <arg name="lean" type="fixed"/>
+      <arg name="color0_rgba8" type="uint"/>
+      <arg name="color1_rgba8" type="uint"/>
+      <arg name="color2_rgba8" type="uint"/>
+      <arg name="color3_rgba8" type="uint"/>
+    </request>
+  </interface>
+</protocol>
