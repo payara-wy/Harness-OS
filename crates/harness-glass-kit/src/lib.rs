@@ -971,4 +971,181 @@ mod tests {
         assert!(r3.damage_rects.is_empty());
         assert_eq!((static_calls, dynamic_calls, transient_calls), (1, 2, 3));
     }
+
+    fn alpha_centroid_and_mass(px: &Pixmap) -> (f64, f64, f64) {
+        let w = px.width() as usize;
+        let h = px.height() as usize;
+        let data = px.data();
+        let mut sum_a = 0.0f64;
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        for y in 0..h {
+            for x in 0..w {
+                let a = data[(y * w + x) * 4 + 3] as f64;
+                if a > 0.0 {
+                    sum_a += a;
+                    sum_x += (x as f64) * a;
+                    sum_y += (y as f64) * a;
+                }
+            }
+        }
+        (sum_x / sum_a.max(1.0), sum_y / sum_a.max(1.0), sum_a)
+    }
+
+    #[test]
+    fn subpixel_marquee_blitter_transfers_energy_smoothly_across_fractional_shifts() {
+        let mut painter = KitPainter::new();
+        let clip = RectF::new(0.0, 0.0, 260.0, 48.0);
+        let mut centroids = Vec::new();
+        let mut masses = Vec::new();
+        for step in 0..=4 {
+            let mut px = Pixmap::new(260, 48).unwrap();
+            let fx = 24.0 + step as f32 * 0.25;
+            painter.draw_text_clipped_subpixel(
+                &mut px,
+                "LIQUID GLASS",
+                fx,
+                14.0,
+                11.5,
+                true,
+                tiny_skia::Color::WHITE,
+                clip,
+            );
+            let (cx, _, mass) = alpha_centroid_and_mass(&px);
+            assert!(mass > 500.0, "subpixel marquee text must rasterize visible ink");
+            centroids.push(cx);
+            masses.push(mass);
+        }
+        // Horizontal centroid must advance smoothly by ~0.25px per step (eliminating 0/1px integer stepping)
+        for i in 0..4 {
+            let dx = centroids[i + 1] - centroids[i];
+            assert!(
+                (dx - 0.25).abs() < 0.06,
+                "subpixel step {i} shifted centroid by {dx:.4}px (expected ~0.25px)"
+            );
+            let mass_rel = (masses[i + 1] - masses[0]).abs() / masses[0];
+            assert!(
+                mass_rel < 0.03,
+                "subpixel shift {i} altered total ink energy by {:.2}%",
+                mass_rel * 100.0
+            );
+        }
+    }
+
+    fn alpha_x_span(px: &Pixmap) -> (usize, usize) {
+        let w = px.width() as usize;
+        let h = px.height() as usize;
+        let data = px.data();
+        let mut min_x = w;
+        let mut max_x = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if data[(y * w + x) * 4 + 3] > 0 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        (min_x, max_x)
+    }
+
+    #[test]
+    fn drum_row_vertical_foreshortening_keeps_horizontal_centroid_locked() {
+        let mut painter = KitPainter::new();
+        let clip = RectF::new(0.0, 0.0, 180.0, 64.0);
+        let scales = [1.0f32, 0.90, 0.78, 0.62, 0.50];
+        let mut base_span: Option<(usize, usize)> = None;
+        let mut base_cx: Option<f64> = None;
+        for &sy in &scales {
+            let mut px = Pixmap::new(180, 64).unwrap();
+            painter.draw_text_drum_row(
+                &mut px,
+                "42",
+                90.0,
+                32.0,
+                16.5,
+                true,
+                sy,
+                tiny_skia::Color::WHITE,
+                clip,
+            );
+            let span = alpha_x_span(&px);
+            let (cx, _, mass) = alpha_centroid_and_mass(&px);
+            assert!(mass > 100.0);
+            if let Some(s0) = base_span {
+                assert_eq!(
+                    span, s0,
+                    "DateReel horizontal ink span must stay strictly 0px locked at scale_y={sy}"
+                );
+            } else {
+                base_span = Some(span);
+            }
+            if let Some(c0) = base_cx {
+                assert!(
+                    (cx - c0).abs() < 0.25,
+                    "DateReel horizontal centroid drifted by {:.4}px at scale_y={sy}",
+                    (cx - c0).abs()
+                );
+            } else {
+                base_cx = Some(cx);
+            }
+        }
+    }
+
+    #[test]
+    fn date_reel_wrap_around_takes_shortest_arc_without_backward_snap() {
+        let mut reel =
+            GlassDateReel::with_mode(RectF::new(0.0, 0.0, 260.0, 176.0), DateReelMode::Time, 1, 12);
+        let len = reel.columns[0].len() as f32;
+        assert!(len >= 12.0);
+        reel.set_column_offset(0, len - 0.18);
+        reel.step_column_by(0, 1); // wraps target cleanly to 0 across boundary
+        let mut min_dist_to_boundary = f32::MAX;
+        for _ in 0..120 {
+            reel.step(1.0 / 60.0);
+            let off = reel.offsets[0];
+            // Offset must stay near boundary (either > len-1.0 or < 1.0), never snapping backward through mid-column!
+            let dist = off.min(len - off);
+            min_dist_to_boundary = min_dist_to_boundary.min(dist);
+            assert!(
+                dist < 1.2,
+                "wrap-around jumped backward to off={off:.3} (len={len})"
+            );
+        }
+        assert!(min_dist_to_boundary < 0.05);
+    }
+
+    #[test]
+    fn glass_tabs_relies_on_vulkan_optical_magnification_without_cpu_size_jump() {
+        let mut painter = KitPainter::new();
+        let mut underlay = Pixmap::new(400, 100).unwrap();
+        let mut overlay = Pixmap::new(400, 100).unwrap();
+        let mut panels = Vec::new();
+        let mut sweep = None;
+        let mut frame = GlassFrameBuilder {
+            palette: GlassPalette::light(),
+            painter: &mut painter,
+            underlay: &mut underlay,
+            overlay: &mut overlay,
+            panels: &mut panels,
+            sweep: &mut sweep,
+            pointer_pos: (200.0, 50.0),
+        };
+        let mut tabs = GlassTabs::new(
+            vec!["Prism".into(), "Dome".into(), "Caustic".into()],
+            RectF::new(20.0, 20.0, 360.0, 44.0),
+            2,
+        );
+        tabs.press_spring.snap(0.95);
+        tabs.thumb_pos.value = 1.6;
+        tabs.render(&mut frame);
+        let lens = panels
+            .last()
+            .expect("GlassTabs must emit active liquid-glass lens panel");
+        assert!(
+            lens.style.magnification >= 0.18,
+            "Active GlassTabs lens must use optical magnification >= 0.18 (got {})",
+            lens.style.magnification
+        );
+    }
 }

@@ -198,6 +198,28 @@ impl TextMaskLru {
         None
     }
 
+    fn get_borrowed_no_stats(
+        &self,
+        text: &str,
+        font_size_tenth: u16,
+        bold: bool,
+        max_w_px: u32,
+    ) -> Option<&CachedTextMask> {
+        let h = hash_text_lookup(text, font_size_tenth, bold, max_w_px);
+        if let Some(bucket) = self.buckets.get(&h) {
+            for (k, v) in bucket {
+                if k.font_size_tenth == font_size_tenth
+                    && k.bold == bold
+                    && k.max_w_px == max_w_px
+                    && k.text == text
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
     fn insert(&mut self, key: TextCacheKey, val: CachedTextMask) {
         let entry_bytes = val.alpha.len() + key.text.len() + 64;
         if entry_bytes > self.budget_bytes {
@@ -1309,7 +1331,7 @@ impl KitPainter {
         self.draw_text_inner(pixmap, text, x, y, rect.w.max(w + 8.0), font_size, bold, color, None);
     }
 
-    /// 在指定裁剪矩形内绘制文本（用于 `GlassBadge` 跑马灯、`GlassDateReel` 滚轮防溢出）
+    /// 在指定裁剪矩形内绘制文本（静态整数像素对齐）
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_clipped(
         &mut self,
@@ -1333,6 +1355,256 @@ impl KitPainter {
             color,
             Some(clip_rect),
         );
+    }
+
+    /// 亚像素平滑裁剪文本绘制（用于 `GlassBadge` 跑马灯等连续移动文字：100% 复用 `TextMaskLru`，零 0/1px 跳变与果冻抖动！）
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_clipped_subpixel(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        bold: bool,
+        color: Color,
+        clip_rect: RectF,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let cr = (color.red() * 255.0).round() as u8;
+        let cg = (color.green() * 255.0).round() as u8;
+        let cb = (color.blue() * 255.0).round() as u8;
+        let ca = (color.alpha() * 255.0).round() as u8;
+        if ca == 0 {
+            return;
+        }
+        let is_color_emoji = text.chars().any(|c| c as u32 >= 0x1F000);
+        if is_color_emoji {
+            self.draw_text_clipped(pixmap, text, x, y, font_size, bold, color, clip_rect);
+            return;
+        }
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let cx0 = clip_rect.x.floor() as i32;
+        let cy0 = clip_rect.y.floor() as i32;
+        let cx1 = (clip_rect.x + clip_rect.w).ceil() as i32;
+        let cy1 = (clip_rect.y + clip_rect.h).ceil() as i32;
+
+        let mut ix = x.floor() as i32;
+        let mut fx_u = ((x - x.floor()) * 256.0).round() as u32;
+        if fx_u >= 256 {
+            ix += 1;
+            fx_u = 0;
+        }
+        let mut iy = y.floor() as i32;
+        let mut fy_u = ((y - y.floor()) * 256.0).round() as u32;
+        if fy_u >= 256 {
+            iy += 1;
+            fy_u = 0;
+        }
+
+        let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, 4000.0) else {
+            return;
+        };
+        if fx_u == 0 && fy_u == 0 {
+            Self::blit_alpha_mask(
+                pixmap.data_mut(),
+                pw,
+                ph,
+                ix + cached.min_x,
+                iy + cached.min_y,
+                cached.width as i32,
+                cached.height as i32,
+                &cached.alpha,
+                cr,
+                cg,
+                cb,
+                ca,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        } else {
+            Self::blit_alpha_mask_subpixel(
+                pixmap.data_mut(),
+                pw,
+                ph,
+                ix + cached.min_x,
+                iy + cached.min_y,
+                fx_u,
+                fy_u,
+                cached.width as i32,
+                cached.height as i32,
+                &cached.alpha,
+                cr,
+                cg,
+                cb,
+                ca,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        }
+    }
+
+    /// 3D 圆柱滚轮专用文本绘制（用于 `GlassDateReel`）：
+    /// - 固定字号与固定字重 100% 命中单份 `CachedTextMask`，杜绝因字号微变重新 Hinting 造成的左右晃动；
+    /// - 水平轴向像素严格锁死，仅沿垂直轴做亚像素线性圆柱压缩投影（`scale_y = cos(theta)`），丝滑无抖动。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_drum_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        center_x: f32,
+        center_y: f32,
+        font_size: f32,
+        bold: bool,
+        scale_y: f32,
+        color: Color,
+        clip_rect: RectF,
+    ) {
+        if text.is_empty() || scale_y <= 0.05 {
+            return;
+        }
+        let cr = (color.red() * 255.0).round() as u8;
+        let cg = (color.green() * 255.0).round() as u8;
+        let cb = (color.blue() * 255.0).round() as u8;
+        let ca = (color.alpha() * 255.0).round() as u8;
+        if ca == 0 {
+            return;
+        }
+        let tw = self.measure_text_width(text, font_size, bold);
+        let ox = (center_x - tw * 0.5).round() as i32;
+        let line_cy = font_size * 0.59;
+        let sy = scale_y.clamp(0.35, 1.0);
+
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let cx0 = clip_rect.x.floor() as i32;
+        let cy0 = clip_rect.y.floor() as i32;
+        let cx1 = (clip_rect.x + clip_rect.w).ceil() as i32;
+        let cy1 = (clip_rect.y + clip_rect.h).ceil() as i32;
+
+        let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, 4000.0) else {
+            return;
+        };
+        Self::blit_alpha_mask_scaled_y(
+            pixmap.data_mut(),
+            pw,
+            ph,
+            ox + cached.min_x,
+            cached.min_y,
+            cached.width as i32,
+            cached.height as i32,
+            &cached.alpha,
+            center_y,
+            line_cy,
+            sy,
+            cr,
+            cg,
+            cb,
+            ca,
+            cx0,
+            cy0,
+            cx1,
+            cy1,
+        );
+    }
+
+    fn ensure_cached_text_mask(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        bold: bool,
+        max_w: f32,
+    ) -> Option<&CachedTextMask> {
+        let max_w_clamped = max_w.max(16.0);
+        let font_size_tenth = (font_size * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
+        let max_w_px = max_w_clamped.round() as u32;
+
+        if self
+            .text_cache
+            .get_borrowed(text, font_size_tenth, bold, max_w_px)
+            .is_some()
+        {
+            return self
+                .text_cache
+                .get_borrowed_no_stats(text, font_size_tenth, bold, max_w_px);
+        }
+
+        let key = TextCacheKey {
+            text: text.to_string(),
+            font_size_tenth,
+            bold,
+            max_w_px,
+        };
+
+        self.ensure_fallback_for_text(text);
+        let attrs = Self::make_attrs(&self.text_family, &self.display_family, font_size, bold);
+        let mut buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(font_size, font_size * 1.24),
+        );
+        buffer.set_size(&mut self.font_system, Some(max_w_clamped), Some(600.0));
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let white = TextColor::rgba(255, 255, 255, 255);
+        let mut spans: Vec<(i32, i32, u32, u32, u8)> = Vec::with_capacity(text.len() * 24);
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        buffer.draw(&mut self.font_system, &mut self.swash_cache, white, |gx, gy, w, h, c| {
+            let a = c.a();
+            if a == 0 || w == 0 || h == 0 {
+                return;
+            }
+            min_x = min_x.min(gx);
+            min_y = min_y.min(gy);
+            max_x = max_x.max(gx + w as i32);
+            max_y = max_y.max(gy + h as i32);
+            spans.push((gx, gy, w, h, a));
+        });
+
+        if spans.is_empty() || max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        let bw = (max_x - min_x) as u32;
+        let bh = (max_y - min_y) as u32;
+        let mut alpha = vec![0u8; (bw as usize) * (bh as usize)];
+        for (gx, gy, w, h, a) in spans {
+            let lx0 = (gx - min_x) as usize;
+            let ly0 = (gy - min_y) as usize;
+            let a_u32 = a as u32;
+            for dy in 0..h as usize {
+                let row = (ly0 + dy) * (bw as usize) + lx0;
+                for dx in 0..w as usize {
+                    let dst = &mut alpha[row + dx];
+                    let prev = *dst as u32;
+                    // Porter-Duff SrcOver 合成叠加字形边缘，与逐像素绘制完全位等价
+                    *dst = (a_u32 + (prev * (255 - a_u32) + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+
+        self.text_cache.insert(
+            key,
+            CachedTextMask {
+                min_x,
+                min_y,
+                width: bw,
+                height: bh,
+                alpha,
+            },
+        );
+        self.text_cache
+            .get_borrowed_no_stats(text, font_size_tenth, bold, max_w_px)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1376,14 +1648,7 @@ impl KitPainter {
         // 对普通文本（非彩色 Emoji）走颜色无关 1B/px Alpha Coverage LRU 缓存：命中时零堆分配、完全跳过 HarfBuzz 排版与光栅化！
         let is_color_emoji = text.chars().any(|c| c as u32 >= 0x1F000);
         if !is_color_emoji {
-            let max_w_clamped = max_w.max(16.0);
-            let font_size_tenth = (font_size * 10.0).round().clamp(1.0, u16::MAX as f32) as u16;
-            let max_w_px = max_w_clamped.round() as u32;
-
-            if let Some(cached) =
-                self.text_cache
-                    .get_borrowed(text, font_size_tenth, bold, max_w_px)
-            {
+            if let Some(cached) = self.ensure_cached_text_mask(text, font_size, bold, max_w) {
                 Self::blit_alpha_mask(
                     pixmap.data_mut(),
                     pw,
@@ -1402,94 +1667,7 @@ impl KitPainter {
                     cx1,
                     cy1,
                 );
-                return;
             }
-
-            let key = TextCacheKey {
-                text: text.to_string(),
-                font_size_tenth,
-                bold,
-                max_w_px,
-            };
-
-            self.ensure_fallback_for_text(text);
-            let attrs = Self::make_attrs(&self.text_family, &self.display_family, font_size, bold);
-            let mut buffer = Buffer::new(
-                &mut self.font_system,
-                Metrics::new(font_size, font_size * 1.24),
-            );
-            buffer.set_size(&mut self.font_system, Some(max_w_clamped), Some(600.0));
-            buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
-            buffer.shape_until_scroll(&mut self.font_system, false);
-
-            let white = TextColor::rgba(255, 255, 255, 255);
-            let mut spans: Vec<(i32, i32, u32, u32, u8)> = Vec::with_capacity(text.len() * 24);
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut max_y = i32::MIN;
-
-            buffer.draw(&mut self.font_system, &mut self.swash_cache, white, |gx, gy, w, h, c| {
-                let a = c.a();
-                if a == 0 || w == 0 || h == 0 {
-                    return;
-                }
-                min_x = min_x.min(gx);
-                min_y = min_y.min(gy);
-                max_x = max_x.max(gx + w as i32);
-                max_y = max_y.max(gy + h as i32);
-                spans.push((gx, gy, w, h, a));
-            });
-
-            if spans.is_empty() || max_x <= min_x || max_y <= min_y {
-                return;
-            }
-            let bw = (max_x - min_x) as u32;
-            let bh = (max_y - min_y) as u32;
-            let mut alpha = vec![0u8; (bw as usize) * (bh as usize)];
-            for (gx, gy, w, h, a) in spans {
-                let lx0 = (gx - min_x) as usize;
-                let ly0 = (gy - min_y) as usize;
-                let a_u32 = a as u32;
-                for dy in 0..h as usize {
-                    let row = (ly0 + dy) * (bw as usize) + lx0;
-                    for dx in 0..w as usize {
-                        let dst = &mut alpha[row + dx];
-                        let prev = *dst as u32;
-                        // Porter-Duff SrcOver 合成叠加字形边缘，与逐像素绘制完全位等价
-                        *dst = (a_u32 + (prev * (255 - a_u32) + 127) / 255).min(255) as u8;
-                    }
-                }
-            }
-
-            Self::blit_alpha_mask(
-                pixmap.data_mut(),
-                pw,
-                ph,
-                ox + min_x,
-                oy + min_y,
-                bw as i32,
-                bh as i32,
-                &alpha,
-                cr,
-                cg,
-                cb,
-                ca,
-                cx0,
-                cy0,
-                cx1,
-                cy1,
-            );
-            self.text_cache.insert(
-                key,
-                CachedTextMask {
-                    min_x,
-                    min_y,
-                    width: bw,
-                    height: bh,
-                    alpha,
-                },
-            );
             return;
         }
 
@@ -1643,6 +1821,221 @@ impl KitPainter {
                     data[idx + 3] =
                         (sa + div255_round(data[idx + 3] as u32 * inv_a)).min(255) as u8;
                 }
+            }
+        }
+    }
+
+    /// 亚像素 256 级双线性 Alpha Mask 贴图（连续滚动跑马灯/运动文本零 0/1px 跳变与果冻抖动）
+    #[allow(clippy::too_many_arguments)]
+    fn blit_alpha_mask_subpixel(
+        data: &mut [u8],
+        pw: i32,
+        ph: i32,
+        dst_x: i32,
+        dst_y: i32,
+        fx_u: u32,
+        fy_u: u32,
+        bw: i32,
+        bh: i32,
+        alpha: &[u8],
+        cr: u8,
+        cg: u8,
+        cb: u8,
+        ca: u8,
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+    ) {
+        let clip_x0 = cx0.max(0);
+        let clip_y0 = cy0.max(0);
+        let clip_x1 = cx1.min(pw);
+        let clip_y1 = cy1.min(ph);
+
+        let out_w = bw + i32::from(fx_u > 0);
+        let out_h = bh + i32::from(fy_u > 0);
+        let x_start = dst_x.max(clip_x0);
+        let y_start = dst_y.max(clip_y0);
+        let x_end = (dst_x + out_w).min(clip_x1);
+        let y_end = (dst_y + out_h).min(clip_y1);
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+
+        let w_cx = 256 - fx_u;
+        let w_px = fx_u;
+        let w_cy = 256 - fy_u;
+        let w_py = fy_u;
+        let w00 = w_cx * w_cy;
+        let w10 = w_px * w_cy;
+        let w01 = w_cx * w_py;
+        let w11 = w_px * w_py;
+
+        let cr_u = cr as u32;
+        let cg_u = cg as u32;
+        let cb_u = cb as u32;
+        let ca_u = ca as u32;
+        let bw_u = bw as usize;
+        let pw_u = pw as usize;
+
+        let sample = |sx: i32, sy: i32| -> u32 {
+            if sx >= 0 && sx < bw && sy >= 0 && sy < bh {
+                alpha[(sy as usize) * bw_u + (sx as usize)] as u32
+            } else {
+                0
+            }
+        };
+
+        for py in y_start..y_end {
+            let sy = py - dst_y;
+            let dst_row = (py as usize) * pw_u;
+            for px in x_start..x_end {
+                let sx = px - dst_x;
+                let acc = sample(sx, sy) * w00
+                    + sample(sx - 1, sy) * w10
+                    + sample(sx, sy - 1) * w01
+                    + sample(sx - 1, sy - 1) * w11;
+                let cov = (acc + 32768) >> 16;
+                if cov == 0 {
+                    continue;
+                }
+                let sa = if ca_u == 255 {
+                    cov
+                } else {
+                    div255_round(cov * ca_u)
+                };
+                if sa == 0 {
+                    continue;
+                }
+                let sr = div255_round(cr_u * sa);
+                let sg = div255_round(cg_u * sa);
+                let sb = div255_round(cb_u * sa);
+                let inv_a = 255 - sa;
+                let idx = (dst_row + px as usize) * 4;
+                data[idx] = (sr + div255_round(data[idx] as u32 * inv_a)).min(255) as u8;
+                data[idx + 1] =
+                    (sg + div255_round(data[idx + 1] as u32 * inv_a)).min(255) as u8;
+                data[idx + 2] =
+                    (sb + div255_round(data[idx + 2] as u32 * inv_a)).min(255) as u8;
+                data[idx + 3] =
+                    (sa + div255_round(data[idx + 3] as u32 * inv_a)).min(255) as u8;
+            }
+        }
+    }
+
+    /// 水平锁死、垂直亚像素线性缩放 Alpha Mask 贴图（3D 圆柱滚轮专用，零横向晃动 + 丝滑纵轴透视）
+    #[allow(clippy::too_many_arguments)]
+    fn blit_alpha_mask_scaled_y(
+        data: &mut [u8],
+        pw: i32,
+        ph: i32,
+        dst_x: i32,
+        mask_min_y: i32,
+        bw: i32,
+        bh: i32,
+        alpha: &[u8],
+        center_y: f32,
+        line_cy: f32,
+        scale_y: f32,
+        cr: u8,
+        cg: u8,
+        cb: u8,
+        ca: u8,
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+    ) {
+        let clip_x0 = cx0.max(0);
+        let clip_y0 = cy0.max(0);
+        let clip_x1 = cx1.min(pw);
+        let clip_y1 = cy1.min(ph);
+
+        let x_start = dst_x.max(clip_x0);
+        let x_end = (dst_x + bw).min(clip_x1);
+        if x_start >= x_end {
+            return;
+        }
+
+        let top_rel = mask_min_y as f32 - line_cy;
+        let bot_rel = (mask_min_y + bh) as f32 - line_cy;
+        let y_start = (center_y + top_rel * scale_y - 1.0)
+            .floor()
+            .max(clip_y0 as f32) as i32;
+        let y_end = (center_y + bot_rel * scale_y + 1.0)
+            .ceil()
+            .min(clip_y1 as f32) as i32;
+        if y_start >= y_end {
+            return;
+        }
+
+        let cr_u = cr as u32;
+        let cg_u = cg as u32;
+        let cb_u = cb as u32;
+        let ca_u = ca as u32;
+        let bw_u = bw as usize;
+        let pw_u = pw as usize;
+        let inv_sy = 1.0 / scale_y;
+
+        let sample_row_linear = |sx: usize, sy_f: f32| -> u32 {
+            let y0 = sy_f.floor() as i32;
+            let fy = ((sy_f - y0 as f32) * 256.0).round() as u32;
+            let a0 = if y0 >= 0 && y0 < bh {
+                alpha[(y0 as usize) * bw_u + sx] as u32
+            } else {
+                0
+            };
+            let a1 = if y0 + 1 >= 0 && y0 + 1 < bh {
+                alpha[((y0 + 1) as usize) * bw_u + sx] as u32
+            } else {
+                0
+            };
+            (a0 * (256 - fy) + a1 * fy + 128) >> 8
+        };
+
+        let supersample = scale_y < 0.78;
+        let half_tap = 0.25 * inv_sy;
+
+        for py in y_start..y_end {
+            let buf_y = (py as f32 + 0.5 - center_y) * inv_sy + line_cy;
+            let sy_f = buf_y - mask_min_y as f32 - 0.5;
+            if sy_f < -1.5 || sy_f > bh as f32 + 0.5 {
+                continue;
+            }
+            let dst_row = (py as usize) * pw_u;
+            for px in x_start..x_end {
+                let sx = (px - dst_x) as usize;
+                let cov = if supersample {
+                    (sample_row_linear(sx, sy_f - half_tap)
+                        + sample_row_linear(sx, sy_f + half_tap)
+                        + 1)
+                        >> 1
+                } else {
+                    sample_row_linear(sx, sy_f)
+                };
+                if cov == 0 {
+                    continue;
+                }
+                let sa = if ca_u == 255 {
+                    cov
+                } else {
+                    div255_round(cov * ca_u)
+                };
+                if sa == 0 {
+                    continue;
+                }
+                let sr = div255_round(cr_u * sa);
+                let sg = div255_round(cg_u * sa);
+                let sb = div255_round(cb_u * sa);
+                let inv_a = 255 - sa;
+                let idx = (dst_row + px as usize) * 4;
+                data[idx] = (sr + div255_round(data[idx] as u32 * inv_a)).min(255) as u8;
+                data[idx + 1] =
+                    (sg + div255_round(data[idx + 1] as u32 * inv_a)).min(255) as u8;
+                data[idx + 2] =
+                    (sb + div255_round(data[idx + 2] as u32 * inv_a)).min(255) as u8;
+                data[idx + 3] =
+                    (sa + div255_round(data[idx + 3] as u32 * inv_a)).min(255) as u8;
             }
         }
     }

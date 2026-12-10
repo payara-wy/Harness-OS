@@ -457,6 +457,7 @@ struct SurfaceOverlayPipeline {
     surface_image: vk::Image,
     surface_memory: vk::DeviceMemory,
     surface_view: vk::ImageView,
+    img_usage: vk::ImageUsageFlags,
     staging_buffer: vk::Buffer,
     staging_memory: vk::DeviceMemory,
     staging_ptr: *mut u8,
@@ -671,6 +672,7 @@ impl SurfaceOverlayPipeline {
             surface_image,
             surface_memory,
             surface_view,
+            img_usage,
             staging_buffer,
             staging_memory,
             staging_ptr,
@@ -703,6 +705,76 @@ impl SurfaceOverlayPipeline {
 
     fn slot_uses_external(&self, slot_idx: usize) -> bool {
         self.slot_using_external[slot_idx % self.staging_slots]
+    }
+
+    fn is_renderable(&self, slot_idx: usize) -> bool {
+        self.slot_uses_external(slot_idx) || self.image_initialized
+    }
+
+    /// 零管线重编重建后备纹理与多槽 Staging 缓冲（调用方必须先确保 GPU 队列空闲）。
+    unsafe fn resize_backing(
+        &mut self,
+        instance: &ash::Instance,
+        phys_dev: vk::PhysicalDevice,
+        new_w: u32,
+        new_h: u32,
+    ) {
+        let new_w = new_w.clamp(1, 8192);
+        let new_h = new_h.clamp(1, 8192);
+        if self.width == new_w && self.height == new_h {
+            return;
+        }
+        let (new_image, new_memory, new_view) = create_2d_image(
+            instance,
+            phys_dev,
+            &self.device,
+            new_w,
+            new_h,
+            vk::Format::B8G8R8A8_UNORM,
+            self.img_usage,
+        );
+        let frame_bytes = (new_w as vk::DeviceSize) * (new_h as vk::DeviceSize) * 4;
+        let stage_size = frame_bytes * self.staging_slots as vk::DeviceSize;
+        let (new_stage_buf, new_stage_mem) = create_host_buffer(
+            instance,
+            phys_dev,
+            &self.device,
+            stage_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        );
+        let new_stage_ptr = self
+            .device
+            .map_memory(new_stage_mem, 0, stage_size, vk::MemoryMapFlags::empty())
+            .expect("map resized overlay staging") as *mut u8;
+        std::ptr::write_bytes(new_stage_ptr, 0, stage_size as usize);
+
+        // 先将全部槽位描述符切换至新视图，再安全释放旧外部 DMA-BUF 与旧图像/暂存缓冲
+        for slot in 0..self.staging_slots {
+            self.update_slot_descriptor_view(slot, new_view);
+            self.slot_dmabufs[slot] = None;
+            self.slot_using_external[slot] = false;
+        }
+        self.cached_dmabuf = None;
+        self.cached_dmabuf_seq = 0;
+
+        let old_stage_mem = std::mem::replace(&mut self.staging_memory, new_stage_mem);
+        let old_stage_buf = std::mem::replace(&mut self.staging_buffer, new_stage_buf);
+        self.staging_ptr = new_stage_ptr;
+        let old_view = std::mem::replace(&mut self.surface_view, new_view);
+        let old_image = std::mem::replace(&mut self.surface_image, new_image);
+        let old_mem = std::mem::replace(&mut self.surface_memory, new_memory);
+
+        self.device.unmap_memory(old_stage_mem);
+        self.device.destroy_buffer(old_stage_buf, None);
+        self.device.free_memory(old_stage_mem, None);
+        self.device.destroy_image_view(old_view, None);
+        self.device.destroy_image(old_image, None);
+        self.device.free_memory(old_mem, None);
+
+        self.width = new_w;
+        self.height = new_h;
+        self.uploaded_seq = 0;
+        self.image_initialized = false;
     }
 
     /// 绑定零拷贝导入的 `zwp_linux_dmabuf_v1` `vk::ImageView` 至指定 `frame_slot`：
@@ -943,7 +1015,7 @@ impl SurfaceOverlayPipeline {
         let pc = OverlayPush {
             screen_size: [screen_w, screen_h],
             origin: [0.0, 0.0],
-            size: [self.width as f32, self.height as f32],
+            size: [screen_w, screen_h],
             reserved: [0.0, 0.0],
         };
         self.device.cmd_push_constants(
@@ -995,6 +1067,7 @@ pub struct VulkanGlassEngine {
     pub queue: vk::Queue,
     pub device_name: String,
     pub hw_caps: HardwareCapabilities,
+    pub runtime_cfg: GlassRuntimeConfig,
     pub resolved_cfg: ResolvedRuntimeConfig,
     pub pipeline_build_ms: f64,
     pub pipeline_cache_loaded_bytes: usize,
@@ -1373,6 +1446,7 @@ impl VulkanGlassEngine {
             queue,
             device_name,
             hw_caps,
+            runtime_cfg: runtime_cfg.clone(),
             resolved_cfg,
             pipeline_build_ms,
             pipeline_cache_loaded_bytes,
@@ -1411,6 +1485,132 @@ impl VulkanGlassEngine {
         engine
     }
 
+    /// 零管线重编动态缩放引擎至新物理分辨率：
+    /// - 保留全部已编译 Graphics/Compute Pipeline、ShaderModule、SSBO 与 `VkPipelineCache`；
+    /// - 保持 `staging_slots`（`frames_in_flight`）与 Swapchain 槽位数严格一致；
+    /// - 仅重建尺寸相关图像与暂存缓冲（Mip 金字塔、背景纹理、Underlay DMA-BUF 目标、离屏与回读缓冲），
+    ///   并重新绑定 `glass_renderer` / `wave_renderer` 描述符；
+    /// - 若 `overlay` 已持有有效客户端前景纹理，保留至客户端新尺寸帧抵达以消除拖拽闪屏。
+    ///
+    /// # Safety
+    /// 调用方必须确保 GPU 队列当前无未完成命令缓冲引用本引擎旧资源（内部亦会调用 `device_wait_idle`）。
+    pub unsafe fn resize(&mut self, new_width: u32, new_height: u32, atmosphere: Atmosphere) {
+        let new_width = new_width.clamp(64, 8192);
+        let new_height = new_height.clamp(64, 8192);
+        if new_width == self.width && new_height == self.height {
+            return;
+        }
+
+        let _ = self.device.device_wait_idle();
+
+        // 依据新分辨率重新求解自适应画质/半分辨率 Mip 策略，但锁定 staging_slots 与 Swapchain 一致
+        let mut next_resolved = self.runtime_cfg.resolve(
+            &self.hw_caps,
+            vk::Extent2D {
+                width: new_width,
+                height: new_height,
+            },
+        );
+        next_resolved.frames_in_flight = self.staging_slots;
+        self.resolved_cfg = next_resolved;
+
+        let (mip_w, mip_h, mip_levels, mip_lod_bias) = if self.resolved_cfg.use_half_mip {
+            (
+                new_width.div_ceil(2).max(2),
+                new_height.div_ceil(2).max(2),
+                5u32,
+                -1.0f32,
+            )
+        } else {
+            (new_width, new_height, 6u32, 0.0f32)
+        };
+
+        self.mip_pyramid
+            .resize(&self.instance, self.phys_dev, mip_w, mip_h, mip_levels)
+            .expect("resize BackdropMipPyramid");
+
+        self.backdrop_blit
+            .resize_backing(&self.instance, self.phys_dev, new_width, new_height);
+        self.underlay_dmabuf_pipe
+            .resize_backing(&self.instance, self.phys_dev, new_width, new_height);
+        // 仅当 overlay 尚无有效画面时同步缩放其后备纹理；已有有效前景帧时留待客户端新帧到达再替换，防缩放闪空
+        if !self.overlay.image_initialized && !self.overlay.slot_using_external.iter().any(|&v| v) {
+            self.overlay
+                .resize_backing(&self.instance, self.phys_dev, new_width, new_height);
+        }
+
+        // 零管线重编重绑描述符与光学参数
+        self.glass_renderer.rebind_backdrop(&self.mip_pyramid);
+        self.glass_renderer.set_mip_lod_bias(mip_lod_bias);
+        self.glass_renderer
+            .set_sharp_bicubic(self.resolved_cfg.use_sharp_bicubic);
+        self.glass_renderer
+            .bind_sharp_backdrop(self.backdrop_blit.sampler, self.backdrop_blit.surface_view);
+        self.wave_renderer.rebind_backdrop(&self.mip_pyramid);
+        self.wave_renderer.set_mip_lod_bias(mip_lod_bias);
+
+        // 重建多槽 RGBA16F Mip 暂存缓冲（释放旧映射与内存）
+        let mip_frame_bytes = (mip_w as vk::DeviceSize) * (mip_h as vk::DeviceSize) * 8;
+        let mip_stage_bytes = mip_frame_bytes * self.staging_slots as vk::DeviceSize;
+        let (new_mip_buf, new_mip_mem) = create_host_buffer(
+            &self.instance,
+            self.phys_dev,
+            &self.device,
+            mip_stage_bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        );
+        let new_mip_ptr = self
+            .device
+            .map_memory(new_mip_mem, 0, mip_stage_bytes, vk::MemoryMapFlags::empty())
+            .expect("persistently map resized mip stage") as *mut u16;
+
+        let old_mip_mem = std::mem::replace(&mut self.mip_stage_mem, new_mip_mem);
+        let old_mip_buf = std::mem::replace(&mut self.mip_stage_buf, new_mip_buf);
+        self.mip_stage_ptr = new_mip_ptr;
+        self.device.unmap_memory(old_mip_mem);
+        self.device.destroy_buffer(old_mip_buf, None);
+        self.device.free_memory(old_mip_mem, None);
+
+        // 重建离屏合成图像与回读缓冲（供 headless / bench / 单测使用）
+        let (new_off_img, new_off_mem, new_off_view) = create_2d_image(
+            &self.instance,
+            self.phys_dev,
+            &self.device,
+            new_width,
+            new_height,
+            self.color_format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        );
+        let (new_rb_buf, new_rb_mem) = create_host_buffer(
+            &self.instance,
+            self.phys_dev,
+            &self.device,
+            (new_width as vk::DeviceSize) * (new_height as vk::DeviceSize) * 4,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        );
+
+        let old_off_view = std::mem::replace(&mut self.offscreen_view, new_off_view);
+        let old_off_img = std::mem::replace(&mut self.offscreen_image, new_off_img);
+        let old_off_mem = std::mem::replace(&mut self.offscreen_mem, new_off_mem);
+        let old_rb_buf = std::mem::replace(&mut self.readback_buf, new_rb_buf);
+        let old_rb_mem = std::mem::replace(&mut self.readback_mem, new_rb_mem);
+
+        self.device.destroy_image_view(old_off_view, None);
+        self.device.destroy_image(old_off_img, None);
+        self.device.free_memory(old_off_mem, None);
+        self.device.destroy_buffer(old_rb_buf, None);
+        self.device.free_memory(old_rb_mem, None);
+
+        self.width = new_width;
+        self.height = new_height;
+        self.composited_bgra8
+            .resize((new_width as usize) * (new_height as usize) * 4, 0);
+        self.backdrop_upload_seq = 0;
+        self.update_backdrop(atmosphere, 0.0);
+    }
+
     /// 更新共享环境光场背景并标记下帧重建完整 Mip 金字塔与 VRAM 背景。
     ///
     /// # Safety
@@ -1432,6 +1632,7 @@ impl VulkanGlassEngine {
         &mut self,
         slot_idx: usize,
         underlay_bgra: Option<&[u8]>,
+        underlay_extent: Option<(u32, u32)>,
         dirty_rect: Option<vk::Rect2D>,
     ) -> (vk::Rect2D, vk::DeviceSize) {
         let w = self.width as usize;
@@ -1452,7 +1653,29 @@ impl VulkanGlassEngine {
         if self.base_bgra8.len() == expected_bytes {
             let base = &self.base_bgra8;
             let dst = &mut self.composited_bgra8;
-            if let Some(src) = underlay_bgra.filter(|s| s.len() == expected_bytes) {
+            let exact_match = underlay_bgra.filter(|s| {
+                s.len() == expected_bytes
+                    && underlay_extent.is_none_or(|(uw, uh)| uw == self.width && uh == self.height)
+            });
+            let cross_size = if exact_match.is_none() {
+                underlay_bgra.and_then(|s| {
+                    let (uw, uh) = underlay_extent?;
+                    let uw_u = uw as usize;
+                    let uh_u = uh as usize;
+                    if uw_u > 0
+                        && uh_u > 0
+                        && uw_u.checked_mul(uh_u).and_then(|n| n.checked_mul(4)) == Some(s.len())
+                    {
+                        Some((s, uw_u, uh_u))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            if let Some(src) = exact_match {
                 for y in y0..y1 {
                     let row = y * w;
                     for x in x0..x1 {
@@ -1473,6 +1696,86 @@ impl VulkanGlassEngine {
                                 + ((base[p + 2] as u32 * inv + 127) / 255))
                                 .min(255) as u8;
                             (ob, og, or)
+                        };
+                        dst[p] = b;
+                        dst[p + 1] = g;
+                        dst[p + 2] = r;
+                        dst[p + 3] = 255;
+                    }
+                }
+            } else if let Some((src, sw, sh)) = cross_size {
+                // 跨尺寸容错路径（自由缩放过渡帧或 HiDPI 逻辑缓冲）：定点双线性重采样叠加至引擎物理背景，零闪屏零越界
+                let max_sx = sw - 1;
+                let max_sy = sh - 1;
+                let scale_x_fp = ((sw as u64) << 16) / (w.max(1) as u64);
+                let scale_y_fp = ((sh as u64) << 16) / (h.max(1) as u64);
+                for y in y0..y1 {
+                    let sy_fp = ((y as u64) * scale_y_fp)
+                        .saturating_add(scale_y_fp >> 1)
+                        .saturating_sub(32768);
+                    let sy0 = ((sy_fp >> 16) as usize).min(max_sy);
+                    let sy1 = (sy0 + 1).min(max_sy);
+                    let fy = ((sy_fp >> 8) & 0xFF) as u32;
+                    let ify = 256 - fy;
+                    let row0 = sy0 * sw;
+                    let row1 = sy1 * sw;
+                    let dst_row = y * w;
+                    for x in x0..x1 {
+                        let sx_fp = ((x as u64) * scale_x_fp)
+                            .saturating_add(scale_x_fp >> 1)
+                            .saturating_sub(32768);
+                        let sx0 = ((sx_fp >> 16) as usize).min(max_sx);
+                        let sx1 = (sx0 + 1).min(max_sx);
+                        let fx = ((sx_fp >> 8) & 0xFF) as u32;
+                        let ifx = 256 - fx;
+
+                        let w00 = ifx * ify;
+                        let w10 = fx * ify;
+                        let w01 = ifx * fy;
+                        let w11 = fx * fy;
+
+                        let p00 = (row0 + sx0) * 4;
+                        let p10 = (row0 + sx1) * 4;
+                        let p01 = (row1 + sx0) * 4;
+                        let p11 = (row1 + sx1) * 4;
+
+                        let sb = (src[p00] as u32 * w00
+                            + src[p10] as u32 * w10
+                            + src[p01] as u32 * w01
+                            + src[p11] as u32 * w11
+                            + 32768)
+                            >> 16;
+                        let sg = (src[p00 + 1] as u32 * w00
+                            + src[p10 + 1] as u32 * w10
+                            + src[p01 + 1] as u32 * w01
+                            + src[p11 + 1] as u32 * w11
+                            + 32768)
+                            >> 16;
+                        let sr = (src[p00 + 2] as u32 * w00
+                            + src[p10 + 2] as u32 * w10
+                            + src[p01 + 2] as u32 * w01
+                            + src[p11 + 2] as u32 * w11
+                            + 32768)
+                            >> 16;
+                        let sa = (src[p00 + 3] as u32 * w00
+                            + src[p10 + 3] as u32 * w10
+                            + src[p01 + 3] as u32 * w01
+                            + src[p11 + 3] as u32 * w11
+                            + 32768)
+                            >> 16;
+
+                        let p = (dst_row + x) * 4;
+                        let (b, g, r) = if sa == 0 {
+                            (base[p], base[p + 1], base[p + 2])
+                        } else if sa >= 255 {
+                            (sb.min(255) as u8, sg.min(255) as u8, sr.min(255) as u8)
+                        } else {
+                            let inv = 255 - sa;
+                            (
+                                (sb + ((base[p] as u32 * inv + 127) / 255)).min(255) as u8,
+                                (sg + ((base[p + 1] as u32 * inv + 127) / 255)).min(255) as u8,
+                                (sr + ((base[p + 2] as u32 * inv + 127) / 255)).min(255) as u8,
+                            )
                         };
                         dst[p] = b;
                         dst[p + 1] = g;
@@ -1714,6 +2017,60 @@ impl VulkanGlassEngine {
         pointer_pos: [f32; 2],
         light_mix: f32,
     ) -> CompositePassReport {
+        self.record_composite_to_target_slot_tolerant(
+            cmd,
+            slot_idx,
+            target_image,
+            target_view,
+            target_extent,
+            final_layout,
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            None,
+            underlay_dmabuf,
+            underlay_damage,
+            overlay_seq,
+            overlay_bgra,
+            None,
+            overlay_damage,
+            None,
+            sweep,
+            pointer_pos,
+            light_mix,
+        )
+    }
+
+    /// 跨尺寸容错多帧并发合成录制：
+    /// - 允许 `underlay_bgra`、`overlay_bgra` 与 `glass_instances/sweep` 携带独立逻辑缓冲尺寸（自由拖拽过渡帧或 HiDPI 逻辑缓冲），
+    ///   无缝对齐渲染至原生物理 `target_extent`，彻底消除缩放闪屏、黑边与玻璃错位。
+    ///
+    /// # Safety
+    /// 同 [`Self::record_composite_to_target_slot_full`]。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_composite_to_target_slot_tolerant(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot_idx: usize,
+        target_image: vk::Image,
+        target_view: vk::ImageView,
+        target_extent: vk::Extent2D,
+        final_layout: vk::ImageLayout,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_extent: Option<(u32, u32)>,
+        underlay_dmabuf: Option<&DmaBufBufferData>,
+        underlay_damage: &[PhysicalRect],
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        overlay_extent: Option<(u32, u32)>,
+        overlay_damage: &[PhysicalRect],
+        coord_extent: Option<(u32, u32)>,
+        sweep: &SweepWaveParams,
+        pointer_pos: [f32; 2],
+        light_mix: f32,
+    ) -> CompositePassReport {
         let mut report = CompositePassReport::default();
         let slot = slot_idx % self.staging_slots;
         let base_instance = slot * MAX_GLASS_INSTANCES;
@@ -1935,9 +2292,12 @@ impl VulkanGlassEngine {
                 report.used_underlay_dmabuf = true;
                 report.mip_dirty_area_pct = 100.0;
             } else {
+                let underlay_matches_engine =
+                    underlay_extent.is_none_or(|(uw, uh)| uw == self.width && uh == self.height);
                 let can_partial = self.pyramid_initialized
                     && !self.backdrop_dirty
-                    && self.resolved_cfg.partial_damage_mip;
+                    && self.resolved_cfg.partial_damage_mip
+                    && underlay_matches_engine;
                 let dirty_rect = if can_partial {
                     merge_damage_rect_with_threshold(
                         underlay_damage,
@@ -1950,8 +2310,12 @@ impl VulkanGlassEngine {
                     None
                 };
 
-                let (mip_rect, mip_slot_byte_offset) =
-                    self.stage_composited_backdrop_region(slot, underlay_bgra, dirty_rect);
+                let (mip_rect, mip_slot_byte_offset) = self.stage_composited_backdrop_region(
+                    slot,
+                    underlay_bgra,
+                    underlay_extent,
+                    dirty_rect,
+                );
 
                 self.backdrop_upload_seq = self.backdrop_upload_seq.wrapping_add(1).max(1);
                 let _ = self.backdrop_blit.record_upload_region(
@@ -2039,27 +2403,41 @@ impl VulkanGlassEngine {
             self.pyramid_initialized = true;
         }
 
-        // 若有 Wayland 客户端提交的透明 UI 层，按需整帧或子矩形增量上传纹理
+        // 若有 Wayland 客户端提交的透明 UI 层，按实际提交尺寸容错重建后备纹理并按需增量上传
         if let Some(pixels) = overlay_bgra {
-            let ov_dirty = if self.resolved_cfg.partial_damage_mip {
-                merge_damage_rect_with_threshold(
-                    overlay_damage,
-                    self.width,
-                    self.height,
-                    false,
-                    self.resolved_cfg.partial_damage_threshold,
-                )
-            } else {
-                None
-            };
-            report.used_partial_overlay = self.overlay.record_upload_region(
-                cmd,
-                slot,
-                overlay_seq,
-                false,
-                pixels,
-                ov_dirty,
-            );
+            let (ow, oh) = overlay_extent
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((self.width, self.height));
+            let expected_ov_bytes = (ow as usize)
+                .checked_mul(oh as usize)
+                .and_then(|n| n.checked_mul(4));
+            if expected_ov_bytes == Some(pixels.len()) {
+                let resized_overlay = self.overlay.width != ow || self.overlay.height != oh;
+                if resized_overlay {
+                    let _ = self.device.device_wait_idle();
+                    self.overlay
+                        .resize_backing(&self.instance, self.phys_dev, ow, oh);
+                }
+                let ov_dirty = if !resized_overlay && self.resolved_cfg.partial_damage_mip {
+                    merge_damage_rect_with_threshold(
+                        overlay_damage,
+                        ow,
+                        oh,
+                        false,
+                        self.resolved_cfg.partial_damage_threshold,
+                    )
+                } else {
+                    None
+                };
+                report.used_partial_overlay = self.overlay.record_upload_region(
+                    cmd,
+                    slot,
+                    overlay_seq,
+                    resized_overlay,
+                    pixels,
+                    ov_dirty,
+                );
+            }
         }
 
         // 硬件自适配 Pass 1 背景呈现：
@@ -2251,19 +2629,22 @@ impl VulkanGlassEngine {
                 .record_draw_slot(cmd, slot, self.width as f32, self.height as f32);
         }
 
-        // Pass 3: 单次 Instanced Draw 渲染全部液态玻璃（采样 per-slot SSBO 切片）
+        // Pass 3: 单次 Instanced Draw 渲染全部液态玻璃（使用帧逻辑缓冲坐标系，与 Underlay/Overlay 在缩放及 HiDPI 下零错位）
+        let (coord_w, coord_h) = coord_extent
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((self.width, self.height));
         self.glass_renderer.record_draw_with_pointer(
             cmd,
-            self.width as f32,
-            self.height as f32,
+            coord_w as f32,
+            coord_h as f32,
             pointer_pos,
             light_mix,
             base_instance as u32,
             instance_count,
         );
 
-        // Pass 4: Wayland 透明前景 UI 叠加层（支持 wl_shm 与 zwp_linux_dmabuf_v1 每槽位独立零拷贝直绑）
-        if overlay_bgra.is_some() || self.overlay.slot_uses_external(slot) {
+        // Pass 4: Wayland 透明前景 UI 叠加层（仅在后备图像已初始化或绑定有效零拷贝 DMA-BUF 时绘制，杜绝采样 UNDEFINED 布局）
+        if self.overlay.is_renderable(slot) {
             self.overlay
                 .record_draw_slot(cmd, slot, self.width as f32, self.height as f32);
         }
@@ -2271,7 +2652,7 @@ impl VulkanGlassEngine {
         // Pass 5: 可选全屏色波 / 页面引力 Gather + Ripple
         if sweep.active {
             self.wave_renderer
-                .record_draw(cmd, self.width as f32, self.height as f32, sweep);
+                .record_draw(cmd, coord_w as f32, coord_h as f32, sweep);
         }
         self.device.cmd_end_rendering(cmd);
 
@@ -2744,6 +3125,219 @@ impl Drop for VulkanGlassEngine {
             self.device.free_memory(self.mip_stage_mem, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_engine_dynamic_resize_preserves_pipelines_and_composites_cleanly() {
+        unsafe {
+            let mut engine = VulkanGlassEngine::new(
+                640,
+                400,
+                Atmosphere::GalleryLight,
+                &[],
+                false,
+            );
+            let orig_overlay_pipe = engine.overlay.pipeline;
+            let orig_backdrop_pipe = engine.backdrop_blit.pipeline;
+            let orig_underlay_pipe = engine.underlay_dmabuf_pipe.pipeline;
+            let sweep = SweepWaveParams::default();
+
+            for &(w, h) in &[(640u32, 400u32), (1024, 600), (480, 640), (1280, 720)] {
+                engine.resize(w, h, Atmosphere::GalleryLight);
+                assert_eq!((engine.width, engine.height), (w, h));
+                assert_eq!(
+                    engine.overlay.pipeline, orig_overlay_pipe,
+                    "resize must never recompile SurfaceOverlayPipeline"
+                );
+                assert_eq!(
+                    engine.backdrop_blit.pipeline, orig_backdrop_pipe,
+                    "resize must never recompile backdrop_blit pipeline"
+                );
+                assert_eq!(
+                    engine.underlay_dmabuf_pipe.pipeline, orig_underlay_pipe,
+                    "resize must never recompile underlay_dmabuf_pipe pipeline"
+                );
+
+                let ov_len = (w as usize) * (h as usize) * 4;
+                let mut ov = vec![0u8; ov_len];
+                // 在左上角涂一块非透明蓝绿前景像素（BGRA: B=220, G=160, R=40, A=255）验证 Overlay 与引擎同步缩放
+                for y in 16..48 {
+                    for x in 16..48 {
+                        let off = (y * w as usize + x) * 4;
+                        ov[off] = 220;
+                        ov[off + 1] = 160;
+                        ov[off + 2] = 40;
+                        ov[off + 3] = 255;
+                    }
+                }
+                let mut rgba = Vec::new();
+                let stats = engine.render_offscreen_frame_full(
+                    &[],
+                    0,
+                    None,
+                    &[],
+                    w as u64 + h as u64,
+                    Some(&ov),
+                    None,
+                    &[],
+                    &sweep,
+                    None,
+                    Some(&mut rgba),
+                );
+                assert_eq!(rgba.len(), ov_len);
+                assert!(stats.ran_downsample_pass);
+                assert_eq!(stats.overlay_draw_calls, 1);
+                let sample_off = (32 * w as usize + 32) * 4;
+                // readback_rgba 为 RGBA 顺序：R≈40, G≈160, B≈220, A=255
+                assert!(
+                    rgba[sample_off + 2] > 180 && rgba[sample_off + 1] > 120,
+                    "resized frame {w}x{h} must present valid overlay pixels (got {:?})",
+                    &rgba[sample_off..sample_off + 4]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_engine_cross_size_underlay_overlay_and_glass_tolerance() {
+        unsafe {
+            // 引擎处于 960x600（模拟拖拽缩放后的新物理 Swapchain 或 1.5x HiDPI），
+            // 客户端尚处于上一帧 640x400 缓冲（左半红色 Underlay + 右半蓝绿 Overlay + 居中液态玻璃）
+            let mut engine = VulkanGlassEngine::new(
+                960,
+                600,
+                Atmosphere::GalleryLight,
+                &[],
+                false,
+            );
+            let (bw, bh) = (640u32, 400u32);
+            let mut u_bgra = vec![0u8; (bw * bh * 4) as usize];
+            let mut o_bgra = vec![0u8; (bw * bh * 4) as usize];
+            for y in 0..bh as usize {
+                for x in 0..bw as usize {
+                    let off = (y * bw as usize + x) * 4;
+                    // 整幅 Underlay 涂亮红 (BGRA: 20, 30, 230, 255)
+                    u_bgra[off] = 20;
+                    u_bgra[off + 1] = 30;
+                    u_bgra[off + 2] = 230;
+                    u_bgra[off + 3] = 255;
+                    // 右半 Overlay 涂不透明青蓝 (BGRA: 230, 200, 30, 255)
+                    if x >= (bw as usize / 2) {
+                        o_bgra[off] = 230;
+                        o_bgra[off + 1] = 200;
+                        o_bgra[off + 2] = 30;
+                        o_bgra[off + 3] = 255;
+                    }
+                }
+            }
+            let sweep = SweepWaveParams::default();
+            let panel = smithay_liquid_glass::GlassInstance::from_rect_and_style(
+                [240.0, 150.0, 160.0, 100.0],
+                smithay_liquid_glass::GlassStyle::default(),
+            );
+
+            engine
+                .device
+                .reset_command_buffer(engine.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            engine
+                .device
+                .begin_command_buffer(
+                    engine.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .unwrap();
+            let _ = engine.record_composite_to_target_slot_tolerant(
+                engine.cmd_buf,
+                0,
+                engine.offscreen_image,
+                engine.offscreen_view,
+                vk::Extent2D {
+                    width: engine.width,
+                    height: engine.height,
+                },
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                &[panel],
+                1,
+                Some(&u_bgra),
+                Some((bw, bh)),
+                None,
+                &[],
+                1,
+                Some(&o_bgra),
+                Some((bw, bh)),
+                &[],
+                Some((bw, bh)),
+                &sweep,
+                [320.0, 200.0],
+                0.5,
+            );
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: engine.width,
+                    height: engine.height,
+                    depth: 1,
+                })];
+            engine.device.cmd_copy_image_to_buffer(
+                engine.cmd_buf,
+                engine.offscreen_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                engine.readback_buf,
+                &copy,
+            );
+            engine.device.end_command_buffer(engine.cmd_buf).unwrap();
+            engine.device.reset_fences(&[engine.fence]).unwrap();
+            let cmds = [engine.cmd_buf];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            engine
+                .device
+                .queue_submit(engine.queue, &submit, engine.fence)
+                .unwrap();
+            engine
+                .device
+                .wait_for_fences(&[engine.fence], true, u64::MAX)
+                .unwrap();
+
+            let total_bytes = (engine.width * engine.height * 4) as usize;
+            let ptr = engine
+                .device
+                .map_memory(
+                    engine.readback_mem,
+                    0,
+                    total_bytes as vk::DeviceSize,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .unwrap() as *const u8;
+            let bgra = std::slice::from_raw_parts(ptr, total_bytes).to_vec();
+            engine.device.unmap_memory(engine.readback_mem);
+
+            // 左侧 (x=120, y=300) 必须是缩放铺满的亮红 Underlay（BGRA: B≈20, G≈30, R≈230）
+            let left_off = (300 * engine.width as usize + 120) * 4;
+            assert!(
+                bgra[left_off + 2] > 200 && bgra[left_off] < 60,
+                "cross-size underlay must fill left side seamlessly (got BGRA={:?})",
+                &bgra[left_off..left_off + 4]
+            );
+            // 右侧远端 (x=860, y=300，远超旧宽度 640!) 必须是缩放铺满的青蓝 Overlay（BGRA: B≈230, G≈200, R≈30）
+            let right_off = (300 * engine.width as usize + 860) * 4;
+            assert!(
+                bgra[right_off] > 200 && bgra[right_off + 1] > 170 && bgra[right_off + 2] < 60,
+                "cross-size overlay must stretch across full 960px viewport without right-edge clipping (got BGRA={:?})",
+                &bgra[right_off..right_off + 4]
+            );
         }
     }
 }

@@ -16,11 +16,65 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::vulkan_engine::{Atmosphere, VulkanGlassEngine};
 use crate::wayland_server::{DeferredWlBufferRelease, WaylandCompositorServer};
 use smithay_liquid_glass::GlassRuntimeConfig;
+
+/// 交互式窗口启动配置（支持原生显示器自动探测、显式尺寸覆盖与无边框全屏）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowLaunchConfig {
+    pub explicit_width: Option<u32>,
+    pub explicit_height: Option<u32>,
+    pub fullscreen: bool,
+}
+
+/// 根据显示器物理分辨率、DPI 缩放系数与显式 CLI 覆写计算窗口初始逻辑尺寸（偶数对齐，预留桌面面板边距）
+pub(crate) fn compute_initial_window_logical_size(
+    monitor_phys: Option<(u32, u32)>,
+    scale_factor: f64,
+    explicit_w: Option<u32>,
+    explicit_h: Option<u32>,
+    fullscreen: bool,
+) -> (u32, u32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let align_even = |v: u32| -> u32 { (v & !1).max(320) };
+
+    if fullscreen {
+        if let Some((mw, mh)) = monitor_phys.filter(|&(w, h)| w > 0 && h > 0) {
+            let lw = ((mw as f64) / scale).round().clamp(640.0, 8192.0) as u32;
+            let lh = ((mh as f64) / scale).round().clamp(480.0, 8192.0) as u32;
+            return (lw, lh);
+        }
+        return (1440, 900);
+    }
+
+    let (auto_w, auto_h) = match monitor_phys.filter(|&(w, h)| w > 0 && h > 0) {
+        Some((mw, mh)) => {
+            let mon_lw = ((mw as f64) / scale).round().clamp(640.0, 8192.0) as u32;
+            let mon_lh = ((mh as f64) / scale).round().clamp(480.0, 8192.0) as u32;
+            let target_w = ((mon_lw as f64) * 0.88).round() as u32;
+            let target_h = ((mon_lh as f64) * 0.88).round() as u32;
+            let w = align_even(target_w.clamp(640.min(mon_lw), mon_lw));
+            let h = align_even(target_h.clamp(480.min(mon_lh), mon_lh));
+            (w, h)
+        }
+        None => (1440, 900),
+    };
+
+    let w = explicit_w
+        .map(|v| v.clamp(320, 8192))
+        .unwrap_or(auto_w);
+    let h = explicit_h
+        .map(|v| v.clamp(240, 8192))
+        .unwrap_or(auto_h);
+    (w, h)
+}
 
 struct FrameSlot {
     image_available: vk::Semaphore,
@@ -49,12 +103,19 @@ struct SwapchainState {
     needs_recreate: bool,
 }
 
+type ClientSpawner = Box<dyn FnOnce() -> Child>;
+
 struct InteractiveApp {
+    launch_cfg: WindowLaunchConfig,
     width: u32,
     height: u32,
+    scale_factor: f64,
+    refresh_mhz: i32,
+    minimized: bool,
     atmosphere: Atmosphere,
     runtime_cfg: GlassRuntimeConfig,
     wl_server: WaylandCompositorServer,
+    pending_client: Option<ClientSpawner>,
     child_client: Option<Child>,
     window: Option<Arc<Window>>,
     engine: Option<VulkanGlassEngine>,
@@ -175,11 +236,60 @@ impl InteractiveApp {
     }
 
     fn init_vulkan_window(&mut self, event_loop: &ActiveEventLoop) {
-        let attrs = Window::default_attributes()
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        let monitor_phys = monitor.as_ref().map(|m| {
+            let sz = m.size();
+            (sz.width, sz.height)
+        });
+        let monitor_scale = monitor
+            .as_ref()
+            .map(|m| m.scale_factor())
+            .filter(|s| s.is_finite() && *s > 0.25)
+            .unwrap_or(1.0);
+        self.refresh_mhz = monitor
+            .as_ref()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|hz| hz as i32)
+            .filter(|&hz| hz > 0)
+            .unwrap_or(60_000);
+        let (init_lw, init_lh) = compute_initial_window_logical_size(
+            monitor_phys,
+            monitor_scale,
+            self.launch_cfg.explicit_width,
+            self.launch_cfg.explicit_height,
+            self.launch_cfg.fullscreen,
+        );
+
+        let mut attrs = Window::default_attributes()
             .with_title("Liquid Glass Kit — Wayland + Vulkan 1.3 21-Component Gallery")
-            .with_inner_size(LogicalSize::new(self.width, self.height))
-            .with_resizable(false);
+            .with_inner_size(LogicalSize::new(init_lw, init_lh))
+            .with_min_inner_size(LogicalSize::new(640.0, 480.0))
+            .with_resizable(true);
+        if self.launch_cfg.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor.clone())));
+        }
         let window = Arc::new(event_loop.create_window(attrs).expect("create winit window"));
+        let actual_scale = window.scale_factor();
+        self.scale_factor = if actual_scale.is_finite() && actual_scale > 0.25 {
+            actual_scale
+        } else {
+            monitor_scale
+        };
+        let actual_inner = window.inner_size();
+        let initial_phys_w = if actual_inner.width > 0 {
+            actual_inner.width
+        } else {
+            ((init_lw as f64) * self.scale_factor).round() as u32
+        }
+        .clamp(320, 8192);
+        let initial_phys_h = if actual_inner.height > 0 {
+            actual_inner.height
+        } else {
+            ((init_lh as f64) * self.scale_factor).round() as u32
+        }
+        .clamp(240, 8192);
 
         let display_handle = window.display_handle().expect("display_handle").as_raw();
         let window_handle = window.window_handle().expect("window_handle").as_raw();
@@ -217,14 +327,33 @@ impl InteractiveApp {
                 })
                 .unwrap_or(formats[0]);
 
+            // 以探测后的真实窗口物理尺寸创建引擎与 Swapchain（兼容平铺 WM 强制尺寸与 HiDPI）
+            let caps = surface_loader
+                .get_physical_device_surface_capabilities(phys_dev, surface)
+                .expect("surface capabilities");
+            let initial_extent = if caps.current_extent.width != u32::MAX
+                && caps.current_extent.height != u32::MAX
+                && caps.current_extent.width > 0
+                && caps.current_extent.height > 0
+            {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: initial_phys_w
+                        .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: initial_phys_h
+                        .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                }
+            };
+
             let engine = VulkanGlassEngine::new_with_instance_and_format(
                 entry,
                 instance,
                 phys_dev,
                 queue_family_idx,
                 props,
-                self.width,
-                self.height,
+                initial_extent.width,
+                initial_extent.height,
                 self.atmosphere,
                 true,
                 chosen_fmt.format,
@@ -232,10 +361,6 @@ impl InteractiveApp {
             );
 
             let swapchain_loader = ash::khr::swapchain::Device::new(&engine.instance, &engine.device);
-            let desired_extent = vk::Extent2D {
-                width: self.width,
-                height: self.height,
-            };
             let BuiltSwapchain {
                 swapchain,
                 images,
@@ -248,10 +373,23 @@ impl InteractiveApp {
                 &swapchain_loader,
                 surface,
                 chosen_fmt,
-                desired_extent,
+                initial_extent,
                 vk::SwapchainKHR::null(),
             )
             .expect("create initial swapchain");
+
+            self.width = extent.width;
+            self.height = extent.height;
+            self.wl_server.state.update_output_mode(
+                extent.width,
+                extent.height,
+                self.scale_factor,
+                self.refresh_mhz,
+            );
+            let _ = self.wl_server.display.flush_clients();
+            if let Some(spawn_fn) = self.pending_client.take() {
+                self.child_client = Some(spawn_fn());
+            }
 
             let frames_in_flight = engine.resolved_cfg.frames_in_flight.clamp(1, 3);
             let cmd_pool = engine
@@ -290,6 +428,12 @@ impl InteractiveApp {
             println!("=== Liquid Glass Kit · Wayland + Vulkan 1.3 Interactive Window ===");
             println!("Wayland Socket : {}", self.wl_server.socket_path.display());
             println!("Vulkan Device  : {}", engine.device_name);
+            if let Some((mw, mh)) = monitor_phys {
+                println!(
+                    "Native Monitor : {}x{} (scale={:.2}x, fullscreen={})",
+                    mw, mh, self.scale_factor, self.launch_cfg.fullscreen
+                );
+            }
             println!(
                 "Swapchain      : {}x{} format={:?} present={:?}",
                 extent.width, extent.height, chosen_fmt.format, chosen_present
@@ -301,7 +445,7 @@ impl InteractiveApp {
                 engine.resolved_cfg.use_half_mip,
                 engine.resolved_cfg.partial_damage_mip
             );
-            println!("快捷键         : [1/2/3] 切换光场氛围 | [ESC] 退出");
+            println!("快捷键         : [1-4] 切换页面/氛围 | [T] 浅/深主题 | [F11] 全屏 | [ESC] 退出");
 
             self.window = Some(window);
             self.engine = Some(engine);
@@ -325,7 +469,7 @@ impl InteractiveApp {
     }
 
     fn recreate_swapchain(&mut self) -> bool {
-        let (Some(engine), Some(sc)) = (self.engine.as_ref(), self.swapchain.as_mut()) else {
+        let (Some(engine), Some(sc)) = (self.engine.as_mut(), self.swapchain.as_mut()) else {
             return false;
         };
         let desired = self
@@ -342,7 +486,7 @@ impl InteractiveApp {
         if desired.width == 0 || desired.height == 0 {
             return false;
         }
-        unsafe {
+        let new_extent = unsafe {
             let _ = engine.device.device_wait_idle();
             // 设备已完全空闲，安全释放所有槽位上挂起的 DMA-BUF 令牌
             for slot in &mut sc.frame_slots {
@@ -371,13 +515,44 @@ impl InteractiveApp {
             sc.present_mode = built.present_mode;
             sc.images_in_flight = vec![vk::Fence::null(); sc.images.len()];
             sc.needs_recreate = false;
+
+            // 同步执行零重编管线动态缩放，使引擎背景/Mip金字塔与 Swapchain 始终保持 1:1 原生物理分辨率
+            if engine.width != built.extent.width || engine.height != built.extent.height {
+                engine.resize(built.extent.width, built.extent.height, self.atmosphere);
+            }
+            built.extent
+        };
+        self.width = new_extent.width;
+        self.height = new_extent.height;
+        if let Some(w) = &self.window {
+            let s = w.scale_factor();
+            if s.is_finite() && s > 0.25 {
+                self.scale_factor = s;
+            }
+            if let Some(hz) = w
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+            {
+                if hz > 0 {
+                    self.refresh_mhz = hz as i32;
+                }
+            }
         }
+        self.wl_server.state.update_output_mode(
+            new_extent.width,
+            new_extent.height,
+            self.scale_factor,
+            self.refresh_mhz,
+        );
         let _ = self.wl_server.display.flush_clients();
         true
     }
 
     fn render_present(&mut self) {
         let _ = self.wl_server.poll_once();
+        if self.minimized {
+            return;
+        }
         if self.swapchain.as_ref().is_some_and(|sc| sc.needs_recreate) && !self.recreate_swapchain()
         {
             return;
@@ -466,11 +641,14 @@ impl InteractiveApp {
                 instances,
                 u_seq,
                 u_pixels,
+                u_extent,
                 u_dmabuf,
                 u_dmg,
                 o_buf_seq,
                 mut pixels,
+                o_extent,
                 o_dmg,
+                coord_extent,
                 sweep,
                 o_dmabuf,
             ) = match &frame {
@@ -481,10 +659,14 @@ impl InteractiveApp {
                     if let Some(rel) = &f.underlay_dmabuf_release {
                         pending_releases.push(Arc::clone(rel));
                     }
+                    let u_ext = (f.underlay_width > 0 && f.underlay_height > 0)
+                        .then_some((f.underlay_width, f.underlay_height));
+                    let o_ext = (f.width > 0 && f.height > 0).then_some((f.width, f.height));
                     (
                         f.glass_instances.as_slice(),
                         f.underlay_seq,
                         f.underlay_bgra.as_deref().map(|v| v.as_slice()),
+                        u_ext,
                         f.underlay_dmabuf.as_deref(),
                         f.underlay_damage.as_slice(),
                         f.overlay_buffer_seq,
@@ -493,7 +675,9 @@ impl InteractiveApp {
                         } else {
                             Some(f.bgra_pixels.as_slice())
                         },
+                        o_ext,
                         f.overlay_damage.as_slice(),
+                        o_ext,
                         &f.sweep,
                         f.overlay_dmabuf.as_deref(),
                     )
@@ -503,10 +687,13 @@ impl InteractiveApp {
                     0,
                     None,
                     None,
+                    None,
                     &[][..],
                     0,
                     None,
+                    None,
                     &[][..],
+                    None,
                     &default_sweep,
                     None,
                 ),
@@ -523,7 +710,7 @@ impl InteractiveApp {
             } else {
                 0.35
             };
-            let _ = engine.record_composite_to_target_slot_full(
+            let _ = engine.record_composite_to_target_slot_tolerant(
                 slot_cmd,
                 slot_idx,
                 sc.images[img_i],
@@ -533,11 +720,14 @@ impl InteractiveApp {
                 instances,
                 u_seq,
                 u_pixels,
+                u_extent,
                 u_dmabuf,
                 u_dmg,
                 o_buf_seq,
                 pixels,
+                o_extent,
                 o_dmg,
+                coord_extent,
                 sweep,
                 ptr_pos,
                 light_mix,
@@ -639,11 +829,29 @@ impl ApplicationHandler for InteractiveApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Resized(new_size) => {
+                if new_size.width == 0 || new_size.height == 0 {
+                    self.minimized = true;
+                    return;
+                }
+                self.minimized = false;
                 if let Some(sc) = self.swapchain.as_mut() {
                     sc.needs_recreate = true;
                 }
-                let _ = self.recreate_swapchain();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if scale_factor.is_finite() && scale_factor > 0.25 {
+                    self.scale_factor = scale_factor;
+                }
+                if let Some(sc) = self.swapchain.as_mut() {
+                    sc.needs_recreate = true;
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (phys_w, phys_h) = self
@@ -659,11 +867,19 @@ impl ApplicationHandler for InteractiveApp {
                     })
                     .filter(|&(w, h)| w > 0 && h > 0)
                     .unwrap_or((self.width, self.height));
+                let (logical_w, logical_h) = self
+                    .wl_server
+                    .state
+                    .latest_frame
+                    .as_ref()
+                    .filter(|f| f.width > 0 && f.height > 0)
+                    .map(|f| (f.width, f.height))
+                    .unwrap_or_else(|| self.wl_server.state.output_logical_size());
                 let (lx, ly) = map_physical_cursor_to_logical(
                     position.x,
                     position.y,
-                    self.width,
-                    self.height,
+                    logical_w,
+                    logical_h,
                     phys_w,
                     phys_h,
                 );
@@ -682,6 +898,14 @@ impl ApplicationHandler for InteractiveApp {
                     .send_pointer_button(code, state == ElementState::Pressed);
                 let _ = self.wl_server.display.flush_clients();
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => -(y as f64) * 18.0,
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => -pos.y,
+                };
+                self.wl_server.state.send_pointer_axis(dy);
+                let _ = self.wl_server.display.flush_clients();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
@@ -695,6 +919,18 @@ impl ApplicationHandler for InteractiveApp {
                         match code {
                             KeyCode::Escape => {
                                 event_loop.exit();
+                                return;
+                            }
+                            KeyCode::F11 => {
+                                if let Some(w) = &self.window {
+                                    if w.fullscreen().is_some() {
+                                        w.set_fullscreen(None);
+                                    } else {
+                                        w.set_fullscreen(Some(Fullscreen::Borderless(
+                                            w.current_monitor(),
+                                        )));
+                                    }
+                                }
                                 return;
                             }
                             KeyCode::Digit1 if !is_gallery_or_studio => {
@@ -737,18 +973,24 @@ impl ApplicationHandler for InteractiveApp {
                         }
                     }
                     let evdev = match code {
+                        KeyCode::Backspace => 14,
                         KeyCode::Enter => 28,
                         KeyCode::Digit1 => 2,
                         KeyCode::Digit2 => 3,
                         KeyCode::Digit3 => 4,
                         KeyCode::Digit4 => 5,
                         KeyCode::KeyR => 19,
+                        KeyCode::KeyT => 20,
                         KeyCode::Space => 57,
                         KeyCode::Tab => 15,
+                        KeyCode::Home => 102,
                         KeyCode::ArrowUp => 103,
+                        KeyCode::PageUp => 104,
                         KeyCode::ArrowLeft => 105,
                         KeyCode::ArrowRight => 106,
+                        KeyCode::End => 107,
                         KeyCode::ArrowDown => 108,
+                        KeyCode::PageDown => 109,
                         _ => 0,
                     };
                     if evdev != 0 {
@@ -826,20 +1068,24 @@ pub(crate) fn map_physical_cursor_to_logical(
 
 pub fn run_interactive_window(
     wl_server: WaylandCompositorServer,
-    width: u32,
-    height: u32,
+    launch_cfg: WindowLaunchConfig,
     atmosphere: Atmosphere,
     runtime_cfg: GlassRuntimeConfig,
-    child_client: Option<Child>,
+    pending_client: Option<Box<dyn FnOnce() -> Child>>,
 ) {
     let event_loop = EventLoop::new().expect("create winit event loop");
     let mut app = InteractiveApp {
-        width,
-        height,
+        launch_cfg,
+        width: launch_cfg.explicit_width.unwrap_or(1440),
+        height: launch_cfg.explicit_height.unwrap_or(900),
+        scale_factor: 1.0,
+        refresh_mhz: 60_000,
+        minimized: false,
         atmosphere,
         runtime_cfg,
         wl_server,
-        child_client,
+        pending_client,
+        child_client: None,
         window: None,
         engine: None,
         swapchain: None,
@@ -850,7 +1096,7 @@ pub fn run_interactive_window(
 
 #[cfg(test)]
 mod tests {
-    use super::map_physical_cursor_to_logical;
+    use super::{compute_initial_window_logical_size, map_physical_cursor_to_logical};
 
     #[test]
     fn cursor_mapping_scales_physical_swapchain_extent_to_logical_compositor_coords() {
@@ -865,5 +1111,42 @@ mod tests {
         // 平铺 WM 压缩窗口（Swapchain = 720x600，逻辑 = 1440x900）
         let (x3, y3) = map_physical_cursor_to_logical(360.0, 300.0, 1440, 900, 720, 600);
         assert!((x3 - 720.0).abs() < 1e-6 && (y3 - 450.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn initial_window_size_probes_native_monitor_hidpi_fullscreen_and_explicit_overrides() {
+        // 1920x1080 @ 1x -> ~88% 工作区（留出任务栏与装饰栏空间，偶数对齐）
+        let (w1, h1) = compute_initial_window_logical_size(Some((1920, 1080)), 1.0, None, None, false);
+        assert_eq!((w1, h1), (1690, 950));
+
+        // 2560x1440 @ 1x -> ~88%
+        let (w2, h2) = compute_initial_window_logical_size(Some((2560, 1440)), 1.0, None, None, false);
+        assert_eq!((w2, h2), (2252, 1266));
+
+        // 3840x2160 @ 2x HiDPI -> 逻辑工作区同 1920x1080 的 88%
+        let (w3, h3) = compute_initial_window_logical_size(Some((3840, 2160)), 2.0, None, None, false);
+        assert_eq!((w3, h3), (1690, 950));
+
+        // 1366x768 小屏笔记本 -> 适配不越界
+        let (w4, h4) = compute_initial_window_logical_size(Some((1366, 768)), 1.0, None, None, false);
+        assert!(w4 <= 1366 && h4 <= 768 && w4 >= 1100 && h4 >= 640);
+
+        // Fullscreen -> 原生逻辑尺寸
+        let (wf, hf) = compute_initial_window_logical_size(Some((2560, 1440)), 1.0, None, None, true);
+        assert_eq!((wf, hf), (2560, 1440));
+
+        // 显式 --width / --height 覆盖
+        let (we, he) = compute_initial_window_logical_size(
+            Some((2560, 1440)),
+            1.0,
+            Some(1280),
+            Some(720),
+            false,
+        );
+        assert_eq!((we, he), (1280, 720));
+
+        // 无显示器回退
+        let (wn, hn) = compute_initial_window_logical_size(None, 1.0, None, None, false);
+        assert_eq!((wn, hn), (1440, 900));
     }
 }

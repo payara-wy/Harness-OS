@@ -703,9 +703,13 @@ impl GlassPopover {
         self
     }
 
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.open_spring.set_target(if open { 1.0 } else { 0.0 });
+    }
+
     pub fn toggle(&mut self) {
-        self.open = !self.open;
-        self.open_spring.set_target(if self.open { 1.0 } else { 0.0 });
+        self.set_open(!self.open);
     }
 
     pub fn step(&mut self, dt: f32) -> bool {

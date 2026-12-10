@@ -325,6 +325,221 @@ impl BackdropMipPyramid {
         Ok(res)
     }
 
+    /// 零管线重编动态缩放：保留已编译的 13-Tap Compute Pipeline、ShaderModule 与 DescriptorSetLayout，
+    /// 仅重建底层 `RGBA16F` Mip 图像、显存、视图、采样器与步骤描述符；中途失败时自动回滚新分配并保留旧状态零泄漏。
+    ///
+    /// # Safety
+    /// 调用方必须确保 GPU 已空闲（`device_wait_idle` 或对应命令缓冲全部完成），且之后会调用
+    /// `LiquidGlassRenderer::rebind_backdrop` 与 `WaveSweepRenderer::rebind_backdrop` 更新引用本金字塔的描述符。
+    pub unsafe fn resize(
+        &mut self,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        width: u32,
+        height: u32,
+        requested_mip_levels: u32,
+    ) -> Result<(), MipPyramidError> {
+        if width == 0 || height == 0 {
+            return Err(MipPyramidError::InvalidDimensions(
+                width,
+                height,
+                requested_mip_levels,
+            ));
+        }
+
+        let max_mip_levels = width.max(height).ilog2() + 1;
+        let mip_levels = requested_mip_levels.min(max_mip_levels);
+        if mip_levels < 2 {
+            return Err(MipPyramidError::InvalidDimensions(width, height, mip_levels));
+        }
+        if self.extent.width == width
+            && self.extent.height == height
+            && self.mip_levels == mip_levels
+        {
+            return Ok(());
+        }
+
+        let format = self.format;
+        let extent = vk::Extent2D { width, height };
+
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(mip_levels)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        struct ResizeCleanup<'a> {
+            device: &'a ash::Device,
+            image: Option<vk::Image>,
+            memory: Option<vk::DeviceMemory>,
+            full_view: Option<vk::ImageView>,
+            mip_views: Vec<vk::ImageView>,
+            sampler: Option<vk::Sampler>,
+            descriptor_pool: Option<vk::DescriptorPool>,
+        }
+        impl Drop for ResizeCleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(dp) = self.descriptor_pool {
+                        self.device.destroy_descriptor_pool(dp, None);
+                    }
+                    if let Some(s) = self.sampler {
+                        self.device.destroy_sampler(s, None);
+                    }
+                    for v in self.mip_views.drain(..) {
+                        self.device.destroy_image_view(v, None);
+                    }
+                    if let Some(fv) = self.full_view {
+                        self.device.destroy_image_view(fv, None);
+                    }
+                    if let Some(img) = self.image {
+                        self.device.destroy_image(img, None);
+                    }
+                    if let Some(mem) = self.memory {
+                        self.device.free_memory(mem, None);
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = ResizeCleanup {
+            device: &self.device,
+            image: None,
+            memory: None,
+            full_view: None,
+            mip_views: Vec::with_capacity(mip_levels as usize),
+            sampler: None,
+            descriptor_pool: None,
+        };
+
+        let image = self.device.create_image(&image_info, None)?;
+        cleanup.image = Some(image);
+        let mem_reqs = self.device.get_image_memory_requirements(image);
+        let mem_props = instance.get_physical_device_memory_properties(physical_device);
+        let mem_type = find_memory_type(
+            &mem_props,
+            mem_reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_reqs.size)
+            .memory_type_index(mem_type);
+        let memory = self.device.allocate_memory(&alloc_info, None)?;
+        cleanup.memory = Some(memory);
+        self.device.bind_image_memory(image, memory, 0)?;
+
+        let full_view = create_image_view(&self.device, image, format, 0, mip_levels)?;
+        cleanup.full_view = Some(full_view);
+        for level in 0..mip_levels {
+            cleanup
+                .mip_views
+                .push(create_image_view(&self.device, image, format, level, 1)?);
+        }
+
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .min_lod(0.0)
+            .max_lod((mip_levels - 1) as f32);
+        let sampler = self.device.create_sampler(&sampler_info, None)?;
+        cleanup.sampler = Some(sampler);
+
+        let step_count = (mip_levels - 1) as usize;
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: step_count as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: step_count as u32,
+            },
+        ];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .pool_sizes(&pool_sizes)
+            .max_sets(step_count as u32);
+        let descriptor_pool = self.device.create_descriptor_pool(&pool_info, None)?;
+        cleanup.descriptor_pool = Some(descriptor_pool);
+
+        let layouts = vec![self.descriptor_set_layout; step_count];
+        let alloc_sets = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&layouts);
+        let step_sets = self.device.allocate_descriptor_sets(&alloc_sets)?;
+
+        for (idx, &set) in step_sets.iter().enumerate() {
+            let src_info = [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(cleanup.mip_views[idx])
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let dst_info = [vk::DescriptorImageInfo::default()
+                .image_view(cleanup.mip_views[idx + 1])
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&src_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&dst_info),
+            ];
+            self.device.update_descriptor_sets(&writes, &[]);
+        }
+
+        // 新资源全部就绪：提取新句柄、解除守卫，再安全销毁旧资源
+        let new_image = cleanup.image.take().unwrap();
+        let new_memory = cleanup.memory.take().unwrap();
+        let new_full_view = cleanup.full_view.take().unwrap();
+        let new_mip_views = std::mem::take(&mut cleanup.mip_views);
+        let new_sampler = cleanup.sampler.take().unwrap();
+        let new_descriptor_pool = cleanup.descriptor_pool.take().unwrap();
+        std::mem::forget(cleanup);
+
+        let old_pool = std::mem::replace(&mut self.descriptor_pool, new_descriptor_pool);
+        let old_sampler = std::mem::replace(&mut self.sampler, new_sampler);
+        let old_mip_views = std::mem::replace(&mut self.mip_views, new_mip_views);
+        let old_full_view = std::mem::replace(&mut self.full_view, new_full_view);
+        let old_image = std::mem::replace(&mut self.image, new_image);
+        let old_memory = std::mem::replace(&mut self.memory, new_memory);
+        self.step_sets = step_sets;
+        self.extent = extent;
+        self.mip_levels = mip_levels;
+
+        self.device.destroy_descriptor_pool(old_pool, None);
+        self.device.destroy_sampler(old_sampler, None);
+        for v in old_mip_views {
+            self.device.destroy_image_view(v, None);
+        }
+        self.device.destroy_image_view(old_full_view, None);
+        self.device.destroy_image(old_image, None);
+        self.device.free_memory(old_memory, None);
+        Ok(())
+    }
+
     /// 前置条件：调用方已将完整背景图像写入 `mip 0` 且当前布局为 `TRANSFER_DST_OPTIMAL`。
     /// 本方法执行全屏 Compute 13-Tap 生成 `mip 1..N`，并最终将全层级转换为 `SHADER_READ_ONLY_OPTIMAL`。
     ///

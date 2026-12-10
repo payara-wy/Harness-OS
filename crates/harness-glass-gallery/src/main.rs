@@ -8,6 +8,8 @@
 //!   256B `GlassInstance` SSBOs, optional `GlassSweep` / `GlassGather` Pass 5 waves, and crisp
 //!   foreground typography & vector icons.
 
+mod interactive;
+mod layout;
 mod pages;
 
 use std::os::unix::io::AsFd;
@@ -15,11 +17,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Instant;
 
 use harness_glass_kit::{
     copy_pixmap_subrect, emit_glass_frame, DmaBufClientCapabilities, GlassFrameBuilder,
-    GlassPalette, InvalidationDomain, InvalidationTracker, KitPainter, RectF, RetainedLayerCache,
-    SweepOrigin, SweepPalettePreset,
+    GlassPalette, GlassThemeMode, InvalidationDomain, InvalidationTracker, KitPainter, RectF,
+    RetainedLayerCache, SweepOrigin, SweepPalettePreset,
 };
 use harness_glass_protocol::client::{z_glass_shell_v1, z_glass_surface_v1};
 use memmap2::MmapMut;
@@ -31,9 +34,10 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
+use crate::interactive::{StageUpdate, SweepControlRef};
 use crate::pages::{
-    page_nav_rects, render_gallery_page_dynamic, render_gallery_page_static,
-    render_gallery_page_transient, GalleryConfig, GalleryPage, TransientOverlayState,
+    render_gallery_page_dynamic, render_gallery_page_static, render_gallery_page_transient,
+    GalleryConfig, GalleryPage, TransientOverlayState,
 };
 
 const MAX_PENDING_SLOT_DAMAGE: usize = 16;
@@ -332,25 +336,39 @@ struct GalleryApp {
 
     width: u32,
     height: u32,
+    output_version: u32,
+    output_scale: u32,
+    pending_output_mode: Option<(u32, u32)>,
+    pending_output_scale: Option<u32>,
     palette: GlassPalette,
     cfg: GalleryConfig,
     animate_live: bool,
     sweep_step: f32,
+    deterministic_sweep_step: bool,
     transient_demo: bool,
     pointer_pos: (f32, f32),
     painter: KitPainter,
     needs_redraw: bool,
+    last_tick: Instant,
+    stage_animating: bool,
+    frame_callback_pending: bool,
+    feedback_timer: f32,
 }
 
 impl GalleryApp {
     fn new(
         palette: GlassPalette,
-        cfg: GalleryConfig,
+        mut cfg: GalleryConfig,
         animate_live: bool,
         retained_enabled: bool,
         sweep_step: f32,
+        deterministic_sweep_step: bool,
         transient_demo: bool,
     ) -> Self {
+        cfg.relayout(1440.0, 900.0);
+        cfg.stage
+            .sync_initial_state(palette, cfg.anim_t, cfg.sweep_origin, cfg.gather_mode);
+        cfg.live_interactive = !deterministic_sweep_step;
         let transient = if transient_demo {
             TransientOverlayState {
                 cursor_visible: true,
@@ -387,14 +405,102 @@ impl GalleryApp {
             transient,
             width: 1440,
             height: 900,
+            output_version: 2,
+            output_scale: 1,
+            pending_output_mode: None,
+            pending_output_scale: None,
             palette,
             cfg,
             animate_live,
             sweep_step,
+            deterministic_sweep_step,
             transient_demo,
             pointer_pos: (500.0, 240.0),
             painter: KitPainter::new(),
             needs_redraw: true,
+            last_tick: Instant::now(),
+            stage_animating: false,
+            frame_callback_pending: false,
+            feedback_timer: 0.0,
+        }
+    }
+
+    /// 原子应用 `wl_output` 物理分辨率与 HiDPI 缩放因子，推算逻辑视口尺寸并触发响应流式重排
+    fn apply_output_geometry(&mut self) {
+        let scale = self
+            .pending_output_scale
+            .take()
+            .unwrap_or(self.output_scale)
+            .max(1);
+        let (logical_w, logical_h) = if let Some((phys_w, phys_h)) = self.pending_output_mode.take()
+        {
+            ((phys_w / scale).max(640), (phys_h / scale).max(480))
+        } else if scale != self.output_scale {
+            let old_phys_w = self.width.saturating_mul(self.output_scale);
+            let old_phys_h = self.height.saturating_mul(self.output_scale);
+            ((old_phys_w / scale).max(640), (old_phys_h / scale).max(480))
+        } else {
+            return;
+        };
+
+        let size_changed = logical_w != self.width || logical_h != self.height;
+        let scale_changed = scale != self.output_scale;
+        self.output_scale = scale;
+        if size_changed || scale_changed {
+            self.width = logical_w;
+            self.height = logical_h;
+            self.cfg.relayout(logical_w as f32, logical_h as f32);
+            self.tracker.set_viewport(logical_w, logical_h);
+            let _ = self.tracker.set_scale(scale as f32);
+            self.retained.invalidate();
+            self.needs_redraw = true;
+        }
+    }
+
+    fn apply_stage_update(&mut self, upd: StageUpdate) {
+        if let Some(mode) = upd.toggle_theme {
+            let new_pal = match mode {
+                GlassThemeMode::Light => GlassPalette::light(),
+                GlassThemeMode::Dark => GlassPalette::dark(),
+            };
+            if new_pal.is_light() != self.palette.is_light() {
+                self.palette = new_pal;
+                self.cfg.stage.sync_palette(self.palette);
+                self.tracker.bump(InvalidationDomain::Style);
+                self.needs_redraw = true;
+            }
+        }
+        if upd.static_dirty {
+            self.tracker.bump(InvalidationDomain::Content);
+            self.needs_redraw = true;
+        }
+        if upd.dynamic_dirty {
+            self.tracker.bump(InvalidationDomain::Dynamic);
+            self.needs_redraw = true;
+        }
+        if let Some(msg) = upd.feedback {
+            if !self.transient_demo {
+                self.transient.cursor_visible = false;
+                self.transient.cursor_pos = (
+                    self.pointer_pos
+                        .0
+                        .clamp(24.0, (self.width as f32 - 260.0).max(24.0)),
+                    self.pointer_pos
+                        .1
+                        .clamp(48.0, (self.height as f32 - 48.0).max(48.0)),
+                );
+                self.transient.tooltip = Some(msg);
+                self.feedback_timer = 1.6;
+                self.tracker.bump(InvalidationDomain::Transient);
+                self.needs_redraw = true;
+            }
+        }
+        if upd.needs_anim || self.feedback_timer > 0.0 {
+            if !self.stage_animating {
+                self.last_tick = Instant::now();
+            }
+            self.stage_animating = true;
+            self.needs_redraw = true;
         }
     }
 
@@ -550,7 +656,10 @@ impl GalleryApp {
                 }
             }
         }
-        let _cb = o_surf.frame(qh, ());
+        if !self.frame_callback_pending {
+            let _cb = o_surf.frame(qh, ());
+            self.frame_callback_pending = true;
+        }
         o_surf.commit();
         self.needs_redraw = false;
     }
@@ -580,7 +689,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GalleryApp {
                     state.shm = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_output" => {
-                    state.output = Some(registry.bind(name, version.min(2), qh, ()));
+                    let bound_ver = version.min(2);
+                    state.output_version = bound_ver;
+                    state.output = Some(registry.bind(name, bound_ver, qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(5), qh, ()));
@@ -636,25 +747,95 @@ impl Dispatch<wl_callback::WlCallback, ()> for GalleryApp {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.animate_live {
-            state.cfg.anim_t += 1.0 / 60.0;
-            if state.cfg.page == GalleryPage::Sweep {
-                state.cfg.sweep_progress = (state.cfg.sweep_progress + state.sweep_step) % 1.0;
+        state.frame_callback_pending = false;
+
+        if state.deterministic_sweep_step {
+            if state.animate_live {
+                state.cfg.anim_t += 1.0 / 60.0;
+                if state.cfg.page == GalleryPage::Sweep {
+                    state.cfg.sweep_progress = (state.cfg.sweep_progress + state.sweep_step) % 1.0;
+                }
+                state.tracker.bump(InvalidationDomain::Dynamic);
+                if state.transient_demo {
+                    let p = state.cfg.anim_t;
+                    let vw = state.width as f32;
+                    let vh = state.height as f32;
+                    state.transient.cursor_pos = (
+                        vw * 0.5 + vw * 0.25 * (p * 1.4).sin(),
+                        vh * 0.49 + vh * 0.20 * (p * 1.1).cos(),
+                    );
+                    state.transient.tooltip = Some(format!(
+                        "Sweep {:.0}% · Transient Cursor",
+                        state.cfg.sweep_progress * 100.0
+                    ));
+                    state.tracker.bump(InvalidationDomain::Transient);
+                }
+                state.needs_redraw = true;
             }
-            state.tracker.bump(InvalidationDomain::Dynamic);
-            if state.transient_demo {
-                let p = state.cfg.anim_t;
-                state.transient.cursor_pos = (
-                    720.0 + 360.0 * (p * 1.4).sin(),
-                    440.0 + 180.0 * (p * 1.1).cos(),
-                );
-                state.transient.tooltip = Some(format!(
-                    "Sweep {:.0}% · Transient Cursor",
-                    state.cfg.sweep_progress * 100.0
-                ));
-                state.tracker.bump(InvalidationDomain::Transient);
+            return;
+        }
+
+        if state.animate_live || state.stage_animating {
+            let now = Instant::now();
+            let dt = now.duration_since(state.last_tick).as_secs_f32().clamp(0.001, 0.05);
+            state.last_tick = now;
+
+            let page = state.cfg.page;
+            let animate_live = state.animate_live;
+            let upd = {
+                let mut swp = SweepControlRef {
+                    origin: &mut state.cfg.sweep_origin,
+                    palette: &mut state.cfg.sweep_palette,
+                    progress: &mut state.cfg.sweep_progress,
+                    gather_mode: &mut state.cfg.gather_mode,
+                };
+                state.cfg.stage.step(page, dt, animate_live, &mut swp)
+            };
+
+            if upd.static_dirty {
+                state.tracker.bump(InvalidationDomain::Content);
             }
-            state.needs_redraw = true;
+            if upd.dynamic_dirty {
+                state.tracker.bump(InvalidationDomain::Dynamic);
+            }
+
+            if state.animate_live {
+                state.cfg.anim_t += dt;
+                if state.cfg.page == GalleryPage::Sweep && !state.cfg.stage.p4_live_playing {
+                    state.cfg.sweep_progress =
+                        (state.cfg.sweep_progress + state.sweep_step * (dt * 60.0)) % 1.0;
+                }
+                state.tracker.bump(InvalidationDomain::Dynamic);
+                if state.transient_demo {
+                    let p = state.cfg.anim_t;
+                    let vw = state.width as f32;
+                    let vh = state.height as f32;
+                    state.transient.cursor_pos = (
+                        vw * 0.5 + vw * 0.25 * (p * 1.4).sin(),
+                        vh * 0.49 + vh * 0.20 * (p * 1.1).cos(),
+                    );
+                    state.transient.tooltip = Some(format!(
+                        "Sweep {:.0}% · Transient Cursor",
+                        state.cfg.sweep_progress * 100.0
+                    ));
+                    state.tracker.bump(InvalidationDomain::Transient);
+                }
+            }
+
+            if state.feedback_timer > 0.0 {
+                state.feedback_timer = (state.feedback_timer - dt).max(0.0);
+                if state.feedback_timer == 0.0 && !state.transient_demo {
+                    state.transient.tooltip = None;
+                    state.tracker.bump(InvalidationDomain::Transient);
+                    state.needs_redraw = true;
+                }
+            }
+
+            state.stage_animating = upd.needs_anim || state.feedback_timer > 0.0;
+            if state.animate_live || state.stage_animating || upd.static_dirty || upd.dynamic_dirty
+            {
+                state.needs_redraw = true;
+            }
         }
     }
 }
@@ -671,16 +852,19 @@ impl Dispatch<wl_output::WlOutput, ()> for GalleryApp {
         match event {
             wl_output::Event::Mode { width, height, .. } => {
                 if width > 0 && height > 0 {
-                    state.width = width as u32;
-                    state.height = height as u32;
-                    state.tracker.set_viewport(state.width, state.height);
-                    state.needs_redraw = true;
+                    state.pending_output_mode = Some((width as u32, height as u32));
+                    if state.output_version < 2 {
+                        state.apply_output_geometry();
+                    }
                 }
             }
-            wl_output::Event::Scale { factor }
-                if factor > 0 && state.tracker.set_scale(factor as f32) =>
-            {
-                state.needs_redraw = true;
+            wl_output::Event::Scale { factor } => {
+                if factor > 0 {
+                    state.pending_output_scale = Some(factor as u32);
+                }
+            }
+            wl_output::Event::Done => {
+                state.apply_output_geometry();
             }
             _ => {}
         }
@@ -727,27 +911,80 @@ impl Dispatch<wl_pointer::WlPointer, ()> for GalleryApp {
             } => {
                 let pos = (surface_x as f32, surface_y as f32);
                 state.pointer_pos = pos;
-                state.transient.cursor_visible = true;
-                state.transient.cursor_pos = pos;
-                state.transient.tooltip = Some(format!("({:.0}, {:.0})", pos.0, pos.1));
-                state.tracker.bump(InvalidationDomain::Transient);
-                state.needs_redraw = true;
+                let allow_content_move = state.cfg.layout.scroll_y <= 0.5
+                    || pos.1 >= state.cfg.layout.header_h
+                    || state.cfg.stage.is_dragging();
+                if allow_content_move {
+                    let upd = state.cfg.stage.on_pointer_move(state.cfg.page, pos.0, pos.1);
+                    state.apply_stage_update(upd);
+                }
+                if state.transient_demo {
+                    state.transient.cursor_visible = true;
+                    state.transient.cursor_pos = pos;
+                    state.transient.tooltip = Some(format!("({:.0}, {:.0})", pos.0, pos.1));
+                    state.tracker.bump(InvalidationDomain::Transient);
+                    state.needs_redraw = true;
+                }
             }
             wl_pointer::Event::Button {
                 button: 0x110,
-                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
+                let (px, py) = state.pointer_pos;
+                if pressed {
+                    for (page, rect, _) in state.cfg.layout.nav_rects {
+                        if rect.contains(px, py) {
+                            if state.cfg.set_page(page) {
+                                state.tracker.bump(InvalidationDomain::Content);
+                                state.tracker.bump(InvalidationDomain::Geometry);
+                                state.needs_redraw = true;
+                            }
+                            return;
+                        }
+                    }
+                    // 阻断吸顶页眉区域穿透点击到下方滚动卡片
+                    if py < state.cfg.layout.header_h {
+                        return;
+                    }
+                }
+                let page = state.cfg.page;
+                let palette = state.palette;
+                let upd = {
+                    let mut swp = SweepControlRef {
+                        origin: &mut state.cfg.sweep_origin,
+                        palette: &mut state.cfg.sweep_palette,
+                        progress: &mut state.cfg.sweep_progress,
+                        gather_mode: &mut state.cfg.gather_mode,
+                    };
+                    state
+                        .cfg
+                        .stage
+                        .on_pointer_button(page, px, py, pressed, palette, &mut swp)
+                };
+                state.apply_stage_update(upd);
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
                 ..
             } => {
                 let (px, py) = state.pointer_pos;
-                for (page, rect, _) in page_nav_rects() {
-                    if rect.contains(px, py) {
-                        if state.cfg.page != page {
-                            state.cfg.page = page;
-                            state.tracker.bump(InvalidationDomain::Content);
-                            state.needs_redraw = true;
-                        }
-                        break;
+                if py >= state.cfg.layout.header_h {
+                    let upd = state
+                        .cfg
+                        .stage
+                        .on_pointer_wheel(state.cfg.page, px, py, value as f32);
+                    if upd.static_dirty || upd.dynamic_dirty || upd.needs_anim {
+                        state.apply_stage_update(upd);
+                        return;
                     }
+                }
+                // 未被滚轮控件（如 DateReel）消费时，驱动响应式页面垂直滚动
+                if state.cfg.scroll_by(value as f32 * 2.2) {
+                    state.tracker.bump(InvalidationDomain::Geometry);
+                    state.needs_redraw = true;
                 }
             }
             _ => {}
@@ -772,27 +1009,90 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for GalleryApp {
         {
             match key {
                 2 => {
-                    state.cfg.page = GalleryPage::Controls;
-                    state.tracker.bump(InvalidationDomain::Content);
-                    state.needs_redraw = true;
+                    if state.cfg.set_page(GalleryPage::Controls) {
+                        state.tracker.bump(InvalidationDomain::Content);
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
                 }
                 3 => {
-                    state.cfg.page = GalleryPage::Overlays;
-                    state.tracker.bump(InvalidationDomain::Content);
-                    state.needs_redraw = true;
+                    if state.cfg.set_page(GalleryPage::Overlays) {
+                        state.tracker.bump(InvalidationDomain::Content);
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
                 }
                 4 => {
-                    state.cfg.page = GalleryPage::Surfaces;
-                    state.tracker.bump(InvalidationDomain::Content);
-                    state.needs_redraw = true;
+                    if state.cfg.set_page(GalleryPage::Surfaces) {
+                        state.tracker.bump(InvalidationDomain::Content);
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
                 }
                 5 => {
-                    state.cfg.page = GalleryPage::Sweep;
-                    state.tracker.bump(InvalidationDomain::Content);
+                    if state.cfg.set_page(GalleryPage::Sweep) {
+                        state.tracker.bump(InvalidationDomain::Content);
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                102 => {
+                    // Home 键回到页首
+                    if state.cfg.scroll_to(0.0) {
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                103 => {
+                    // ArrowUp 向上滚动
+                    if state.cfg.scroll_by(-64.0) {
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                104 => {
+                    // PageUp 向上翻页
+                    if state.cfg.scroll_by(-(state.height as f32 * 0.72)) {
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                107 => {
+                    // End 键直达页底
+                    let max_s = state.cfg.layout.max_scroll;
+                    if state.cfg.scroll_to(max_s) {
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                108 => {
+                    // ArrowDown 向下滚动
+                    if state.cfg.scroll_by(64.0) {
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                109 => {
+                    // PageDown 向下翻页
+                    if state.cfg.scroll_by(state.height as f32 * 0.72) {
+                        state.tracker.bump(InvalidationDomain::Geometry);
+                        state.needs_redraw = true;
+                    }
+                }
+                20 => {
+                    // T 键实时切换浅色/深色主题
+                    state.palette = if state.palette.is_light() {
+                        GlassPalette::dark()
+                    } else {
+                        GlassPalette::light()
+                    };
+                    state.cfg.stage.sync_palette(state.palette);
+                    state.tracker.bump(InvalidationDomain::Style);
                     state.needs_redraw = true;
                 }
                 57 => {
-                    // Space 切换波源方向（Style + Dynamic 精确失效）
+                    // Space 切换波源方向并立即发射 Pass 5 色波（Style + Dynamic 精确失效）
+                    state.cfg.gather_mode = false;
                     state.cfg.sweep_origin = match state.cfg.sweep_origin {
                         SweepOrigin::Top => SweepOrigin::Center,
                         SweepOrigin::Center => SweepOrigin::Left,
@@ -801,7 +1101,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for GalleryApp {
                         SweepOrigin::Right => SweepOrigin::Top,
                     };
                     state.cfg.sweep_progress = 0.05;
-                    state.animate_live = true;
+                    if state.cfg.page == GalleryPage::Sweep {
+                        let mut swp = SweepControlRef {
+                            origin: &mut state.cfg.sweep_origin,
+                            palette: &mut state.cfg.sweep_palette,
+                            progress: &mut state.cfg.sweep_progress,
+                            gather_mode: &mut state.cfg.gather_mode,
+                        };
+                        state.cfg.stage.trigger_page4_wave(None, &mut swp);
+                        state.stage_animating = true;
+                        state.last_tick = Instant::now();
+                    } else {
+                        state.animate_live = true;
+                    }
                     state.tracker.bump(InvalidationDomain::Style);
                     state.tracker.bump(InvalidationDomain::Dynamic);
                     state.needs_redraw = true;
@@ -817,10 +1129,12 @@ fn main() {
     let mut cfg = GalleryConfig::default();
     let mut animate_live = false;
     let mut sweep_step: f32 = 0.012;
+    let mut deterministic_sweep_step = false;
     let mut transient_demo = false;
     let mut retained_enabled = RetainedLayerCache::from_env().is_enabled();
     let mut bench_cpu_frames: Option<usize> = None;
     let mut bench_damage_sweep_iters: Option<usize> = None;
+    let mut initial_scroll_y: f32 = 0.0;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -837,7 +1151,12 @@ fn main() {
             }
             "--page" => {
                 if let Some(p) = args.next() {
-                    cfg.page = GalleryPage::from_str_lossy(&p);
+                    let _ = cfg.set_page(GalleryPage::from_str_lossy(&p));
+                }
+            }
+            "--scroll" => {
+                if let Some(v) = args.next() {
+                    initial_scroll_y = v.parse::<f32>().unwrap_or(0.0).max(0.0);
                 }
             }
             "--anim-t" => {
@@ -884,6 +1203,7 @@ fn main() {
             "--sweep-step" => {
                 if let Some(v) = args.next() {
                     sweep_step = v.parse().unwrap_or(0.012);
+                    deterministic_sweep_step = true;
                 }
             }
             "--dusk" => {
@@ -929,6 +1249,9 @@ fn main() {
     }
 
     if let Some(n) = bench_cpu_frames {
+        cfg.relayout(1440.0, 900.0);
+        cfg.stage
+            .sync_initial_state(palette, cfg.anim_t, cfg.sweep_origin, cfg.gather_mode);
         let t_init0 = std::time::Instant::now();
         let mut painter = KitPainter::new();
         let init_ms = t_init0.elapsed().as_secs_f64() * 1000.0;
@@ -1185,10 +1508,14 @@ fn main() {
         animate_live,
         retained_enabled,
         sweep_step,
+        deterministic_sweep_step,
         transient_demo,
     );
     event_queue.roundtrip(&mut app).expect("wayland initial roundtrip");
     event_queue.roundtrip(&mut app).expect("wayland output configure roundtrip");
+    if initial_scroll_y > 0.0 && app.cfg.scroll_to(initial_scroll_y) {
+        app.tracker.bump(InvalidationDomain::Geometry);
+    }
 
     app.render_and_commit(&qh);
     conn.flush().expect("flush initial Wayland gallery commit");

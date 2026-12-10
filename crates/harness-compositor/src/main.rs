@@ -6,7 +6,7 @@ use harness_compositor::dmabuf_interop::run_real_dmabuf_interop_test;
 use harness_compositor::drm_backend::probe_vulkan_drm_readiness;
 use harness_compositor::vulkan_engine::{Atmosphere, VulkanGlassEngine};
 use harness_compositor::wayland_server::WaylandCompositorServer;
-use harness_compositor::window_presenter::run_interactive_window;
+use harness_compositor::window_presenter::{run_interactive_window, WindowLaunchConfig};
 use smithay_liquid_glass::{
     DmaBufMode, FontLoadMode, GlassRuntimeConfig, MipScale, PerformanceProfile, PhysicalRect,
     PresentModePreference,
@@ -86,8 +86,9 @@ fn main() {
     let mut runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp/liquid-glass-wayland"));
-    let mut width: u32 = 1440;
-    let mut height: u32 = 900;
+    let mut explicit_width: Option<u32> = None;
+    let mut explicit_height: Option<u32> = None;
+    let mut fullscreen = false;
     let mut atmosphere = Atmosphere::GalleryLight;
     let mut runtime_cfg = GlassRuntimeConfig::from_env();
     let mut spawn_client_bin: Option<PathBuf> = None;
@@ -165,6 +166,9 @@ fn main() {
             "--window" => {
                 mode = RunMode::InteractiveWindow;
             }
+            "--fullscreen" => {
+                fullscreen = true;
+            }
             "--drm-probe" => {
                 mode = RunMode::DrmProbe;
             }
@@ -175,10 +179,10 @@ fn main() {
                 runtime_dir = PathBuf::from(args.next().expect("--runtime-dir requires path"));
             }
             "--width" => {
-                width = args.next().expect("--width").parse().expect("u32 width");
+                explicit_width = Some(args.next().expect("--width").parse().expect("u32 width"));
             }
             "--height" => {
-                height = args.next().expect("--height").parse().expect("u32 height");
+                explicit_height = Some(args.next().expect("--height").parse().expect("u32 height"));
             }
             "--atmosphere" => {
                 atmosphere = Atmosphere::from_str_lossy(&args.next().expect("--atmosphere"));
@@ -254,6 +258,9 @@ fn main() {
             _ => {}
         }
     }
+
+    let width = explicit_width.unwrap_or(1440).clamp(320, 8192);
+    let height = explicit_height.unwrap_or(900).clamp(240, 8192);
 
     if let RunMode::DrmProbe = mode {
         match probe_vulkan_drm_readiness() {
@@ -359,6 +366,26 @@ fn main() {
     )
     .expect("start Wayland compositor server");
 
+    if let RunMode::InteractiveWindow = mode {
+        let launch_cfg = WindowLaunchConfig {
+            explicit_width,
+            explicit_height,
+            fullscreen,
+        };
+        let rt_clone = runtime_cfg.clone();
+        let pending_client: Option<Box<dyn FnOnce() -> Child>> = spawn_client_bin.map(|bin| {
+            let rdir = runtime_dir.clone();
+            let sname = socket_name.clone();
+            let cargs = client_args.clone();
+            let spawner: Box<dyn FnOnce() -> Child> = Box::new(move || {
+                spawn_wayland_client(&bin, &rdir, &sname, atmosphere, &rt_clone, &cargs)
+            });
+            spawner
+        });
+        run_interactive_window(wl_server, launch_cfg, atmosphere, runtime_cfg, pending_client);
+        return;
+    }
+
     let child = spawn_client_bin.as_ref().map(|bin| {
         spawn_wayland_client(
             bin,
@@ -371,9 +398,7 @@ fn main() {
     });
 
     match mode {
-        RunMode::InteractiveWindow => {
-            run_interactive_window(wl_server, width, height, atmosphere, runtime_cfg, child);
-        }
+        RunMode::InteractiveWindow => unreachable!(),
         RunMode::HeadlessFrame(out_path) => {
             let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);

@@ -1,20 +1,16 @@
-//! Four-Page 21/21 Component Liquid Glass Showcase & Deterministic Motion Bench (1440×900, Zero Overlap)
+//! Four-Page 21/21 Component Liquid Glass Showcase & Interactive Stage (Responsive Adaptive Layout)
 //!
-//! 1:1 Parity Showcase for `https://liquidglass.onemorethink.dev/docs` (`bilalgursen/liquid-glass` v3.2)
-//! on native Wayland (`z_glass_shell_v1` v3) + Vulkan 1.3.
+//! Native Wayland (`z_glass_shell_v1` v3) + Vulkan 1.3 Liquid Glass UI & Motion Kit.
 
 use harness_glass_kit::{
-    AccordionVariant, ActionPhase, ButtonGroupEntry, ButtonVariant, CardPreset, CheckboxShape,
-    ControlSize, DateReelMode, DropdownItem, DropdownOpening, GlassAccordion, GlassActionButton,
-    GlassBadge, GlassButton, GlassButtonGroup, GlassCard, GlassCheckbox, GlassDateReel,
-    GlassDialog, GlassDropdownMenu, GlassFrameBuilder, GlassGather, GlassInput, GlassMenu,
-    GlassPopover, GlassSearch, GlassSelect, GlassSlideToConfirm, GlassSlider, GlassSweep,
-    GlassSwitch, GlassTabs, GlassTempo, GlassToast, GlassToaster, IconKind, IconPosition,
-    InputAdornment, KitPainter, LabelSide, MenuEntry, Orientation, PopoverAction, PopupFrom,
-    PopupSide, RectF, SearchLayer, SelectOption, SweepOrigin, SweepPalettePreset, TabOption,
-    ToastKind,
+    ActionPhase, ControlSize, GlassButton, GlassCard, GlassFrameBuilder, GlassGather, GlassSweep,
+    KitPainter, RectF, SweepOrigin, SweepPalettePreset,
 };
-use tiny_skia::{Color, GradientStop, Point};
+use smithay_liquid_glass::PendingGlassPanel;
+use tiny_skia::{Color, GradientStop, Pixmap, Point};
+
+use crate::interactive::GalleryStage;
+use crate::layout::GalleryLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GalleryPage {
@@ -43,10 +39,20 @@ pub struct GalleryConfig {
     pub sweep_progress: f32,
     pub sweep_dusk: f32,
     pub gather_mode: bool,
+    /// `true` = 交互式实时窗口（跑马灯/弹簧由真实时间步进与鼠标手势驱动）；`false` = 确定性回归/截帧模式
+    pub live_interactive: bool,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub scroll_y: f32,
+    pub layout: GalleryLayout,
+    pub stage: GalleryStage,
 }
 
 impl Default for GalleryConfig {
     fn default() -> Self {
+        let layout = GalleryLayout::compute(1440.0, 900.0, GalleryPage::Controls, 0.0);
+        let mut stage = GalleryStage::default();
+        stage.apply_layout(&layout);
         Self {
             page: GalleryPage::Controls,
             anim_t: 0.45,
@@ -55,18 +61,157 @@ impl Default for GalleryConfig {
             sweep_progress: 0.46,
             sweep_dusk: 0.0,
             gather_mode: false,
+            live_interactive: false,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            scroll_y: 0.0,
+            layout,
+            stage,
         }
     }
 }
 
-/// Top navigation bar hit rects (for interactive pointer page switching)
-pub fn page_nav_rects() -> [(GalleryPage, RectF, &'static str); 4] {
-    [
-        (GalleryPage::Controls, RectF::new(864.0, 24.0, 126.0, 34.0), "1 Controls (9)"),
-        (GalleryPage::Overlays, RectF::new(1000.0, 24.0, 126.0, 34.0), "2 Overlays (7)"),
-        (GalleryPage::Surfaces, RectF::new(1136.0, 24.0, 126.0, 34.0), "3 Surfaces (4)"),
-        (GalleryPage::Sweep, RectF::new(1272.0, 24.0, 132.0, 34.0), "4 Sweep & Gather"),
-    ]
+impl GalleryConfig {
+    /// 依据新视口尺寸重新计算全页响应式布局，并原地同步全部 21 个交互组件几何（零状态丢失）。
+    pub fn relayout(&mut self, viewport_w: f32, viewport_h: f32) {
+        let vw = viewport_w.max(640.0);
+        let vh = viewport_h.max(480.0);
+        let layout = GalleryLayout::compute(vw, vh, self.page, self.scroll_y);
+        self.viewport_w = vw;
+        self.viewport_h = vh;
+        self.scroll_y = layout.scroll_y;
+        self.layout = layout;
+        self.stage.apply_layout(&self.layout);
+    }
+
+    /// 切换演示页面并自动重置滚动位置与响应式布局；若目标页与当前页一致返回 `false`。
+    pub fn set_page(&mut self, page: GalleryPage) -> bool {
+        if self.page == page {
+            return false;
+        }
+        self.page = page;
+        self.scroll_y = 0.0;
+        self.relayout(self.viewport_w, self.viewport_h);
+        true
+    }
+
+    /// 按增量像素垂直滚动当前页面；若已到达顶/底或无需滚动返回 `false`。
+    pub fn scroll_by(&mut self, delta_y: f32) -> bool {
+        self.scroll_to(self.scroll_y + delta_y)
+    }
+
+    /// 滚动至指定垂直偏移（自动夹紧至 `[0, max_scroll]`）。
+    pub fn scroll_to(&mut self, target_y: f32) -> bool {
+        if self.layout.max_scroll <= 0.5 {
+            return false;
+        }
+        let clamped = target_y.clamp(0.0, self.layout.max_scroll);
+        if (clamped - self.scroll_y).abs() < 0.25 {
+            return false;
+        }
+        self.scroll_y = clamped;
+        self.relayout(self.viewport_w, self.viewport_h);
+        true
+    }
+}
+
+fn clear_top_strip(px: &mut Pixmap, strip_h: u32) {
+    let h = strip_h.min(px.height()) as usize;
+    if h == 0 {
+        return;
+    }
+    let bytes = h * px.width() as usize * 4;
+    px.data_mut()[..bytes].fill(0);
+}
+
+fn clip_rect_to_band(r: RectF, vw: f32, min_y: f32, max_y: f32) -> Option<RectF> {
+    let x0 = r.x.max(0.0);
+    let y0 = r.y.max(min_y);
+    let x1 = (r.x + r.w).min(vw);
+    let y1 = (r.y + r.h).min(max_y);
+    if x1 - x0 > 0.5 && y1 - y0 > 0.5 {
+        Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+/// 裁剪/剔除落在可见内容带 `[min_y, max_y]` 之外的玻璃面板，防止滚动时玻璃滑入吸顶页眉或白耗视口外 SSBO 槽位。
+fn clip_panels_to_content_band(
+    panels: &mut Vec<PendingGlassPanel>,
+    start_idx: usize,
+    min_y: f32,
+    max_y: f32,
+    clip_top: bool,
+) {
+    let mut i = start_idx;
+    while i < panels.len() {
+        let keep = {
+            let p = &mut panels[i];
+            let cy = p.y + p.height * 0.5;
+            let mut span_top = p.y;
+            let mut span_bot = p.y + p.height;
+            let has_blob = p.style.blob.width > 0.5 && p.style.blob.height > 0.5;
+            if has_blob {
+                let by = cy + p.style.blob.dy;
+                span_top = span_top.min(by - p.style.blob.height * 0.5);
+                span_bot = span_bot.max(by + p.style.blob.height * 0.5);
+            }
+            let mut has_droplets = false;
+            for d in &p.style.droplets {
+                if d.radius > 0.5 {
+                    has_droplets = true;
+                    span_top = span_top.min(cy + d.dy - d.radius);
+                    span_bot = span_bot.max(cy + d.dy + d.radius);
+                }
+            }
+
+            let top_bound = if clip_top { min_y } else { 0.0 };
+            if span_bot <= top_bound + 1.0 || span_top >= max_y - 1.0 {
+                false
+            } else if clip_top && p.y < min_y {
+                if has_blob || has_droplets {
+                    // 带融液颈部/卫星水滴的复合体若顶部越过页眉线，整体隐藏避免水滴穿透页眉
+                    false
+                } else {
+                    let new_h = (p.y + p.height) - min_y;
+                    if new_h < 6.0 {
+                        false
+                    } else {
+                        p.y = min_y;
+                        p.height = new_h;
+                        p.style.corner_radii[0] = 0.0;
+                        p.style.corner_radii[1] = 0.0;
+                        p.style.corner_radius = p.style.corner_radius.min(new_h * 0.5);
+                        true
+                    }
+                }
+            } else if p.y + p.height > max_y {
+                if has_blob || has_droplets {
+                    // 底部被裁剪的复合体仅在主体仍可见时保留
+                    p.y < max_y - 6.0
+                } else {
+                    let new_h = max_y - p.y;
+                    if new_h < 6.0 {
+                        false
+                    } else {
+                        p.height = new_h;
+                        p.style.corner_radii[2] = 0.0;
+                        p.style.corner_radii[3] = 0.0;
+                        p.style.corner_radius = p.style.corner_radius.min(new_h * 0.5);
+                        true
+                    }
+                }
+            } else {
+                true
+            }
+        };
+        if keep {
+            i += 1;
+        } else {
+            panels.remove(i);
+        }
+    }
 }
 
 fn draw_section_card_bg(frame: &mut GlassFrameBuilder, rect: RectF, title: &str, subtitle: &str) {
@@ -89,7 +234,7 @@ fn draw_section_card_bg(frame: &mut GlassFrameBuilder, rect: RectF, title: &str,
         title,
         rect.x + 18.0,
         rect.y + 13.0,
-        rect.w - 36.0,
+        (rect.w - 36.0).max(40.0),
         13.5,
         true,
         frame.palette.ink_primary,
@@ -99,7 +244,7 @@ fn draw_section_card_bg(frame: &mut GlassFrameBuilder, rect: RectF, title: &str,
         subtitle,
         rect.x + 18.0,
         rect.y + 31.0,
-        rect.w - 36.0,
+        (rect.w - 36.0).max(40.0),
         11.0,
         false,
         frame.palette.ink_muted,
@@ -107,28 +252,82 @@ fn draw_section_card_bg(frame: &mut GlassFrameBuilder, rect: RectF, title: &str,
 }
 
 fn draw_header(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "LIQUID GLASS KIT — 21/21 COMPONENTS (WAYLAND + VULKAN 1.3)",
-        36.0,
-        20.0,
-        800.0,
-        16.0,
-        true,
-        frame.palette.ink_primary,
-    );
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Wayland v3 (z_glass_shell_v1) · Vulkan 1.3 · 256B std430 SDF Metaballs · 13-Tap Compute Mip · Dual Surface",
-        36.0,
-        43.0,
-        810.0,
-        11.5,
-        false,
-        frame.palette.ink_secondary,
-    );
+    let lay = &cfg.layout;
+    let light = frame.palette.is_light();
 
-    for (page, rect, label) in page_nav_rects() {
+    // 滚动状态下铺设吸顶半透明顶栏底衬与分隔线，清晰隔离下方滚动卡片
+    if lay.scroll_y > 0.5 {
+        let scrim = if light {
+            Color::from_rgba8(244, 247, 252, 228)
+        } else {
+            Color::from_rgba8(12, 18, 32, 234)
+        };
+        let sep = if light {
+            Color::from_rgba8(15, 23, 42, 28)
+        } else {
+            Color::from_rgba8(255, 255, 255, 28)
+        };
+        KitPainter::fill_rounded_rect(
+            frame.underlay,
+            RectF::new(0.0, 0.0, lay.viewport_w, lay.header_h),
+            0.0,
+            scrim,
+        );
+        KitPainter::fill_rounded_rect(
+            frame.overlay,
+            RectF::new(0.0, lay.header_h - 1.0, lay.viewport_w, 1.0),
+            0.0,
+            sep,
+        );
+    }
+
+    if !lay.header_compact {
+        let title_w = (lay.nav_rects[0].1.x - lay.stage_x - 16.0).max(200.0);
+        let title_sz = if title_w < 540.0 { 14.0 } else { 16.0 };
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "LIQUID GLASS KIT — 21/21 COMPONENTS (WAYLAND + VULKAN 1.3)",
+            lay.stage_x,
+            20.0,
+            title_w,
+            title_sz,
+            true,
+            frame.palette.ink_primary,
+        );
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Wayland v3 (z_glass_shell_v1) · Vulkan 1.3 · 256B std430 SDF Metaballs · 13-Tap Compute Mip · Dual Surface",
+            lay.stage_x,
+            43.0,
+            title_w,
+            11.5,
+            false,
+            frame.palette.ink_secondary,
+        );
+    } else {
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "LIQUID GLASS KIT — 21/21 COMPONENTS (WAYLAND + VULKAN 1.3)",
+            lay.stage_x,
+            12.0,
+            lay.stage_w,
+            14.5,
+            true,
+            frame.palette.ink_primary,
+        );
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Wayland v3 · Vulkan 1.3 · Responsive Layout · Scroll with Wheel / PgUp / PgDn",
+            lay.stage_x,
+            34.0,
+            lay.stage_w,
+            11.0,
+            false,
+            frame.palette.ink_secondary,
+        );
+    }
+
+    for (page, rect, label) in lay.nav_rects {
         let active = page == cfg.page;
         let btn = if active {
             GlassButton::tinted(label, rect, ControlSize::Sm, frame.palette.accent_blue)
@@ -137,6 +336,42 @@ fn draw_header(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
         };
         btn.render(frame);
     }
+}
+
+fn draw_scrollbar(frame: &mut GlassFrameBuilder, lay: &GalleryLayout) {
+    if lay.max_scroll <= 0.5 || lay.content_height <= lay.viewport_h {
+        return;
+    }
+    let light = frame.palette.is_light();
+    let track_x = (lay.viewport_w - 10.0).max(lay.stage_x + lay.stage_w + 3.0);
+    let track_y = lay.header_h + 6.0;
+    let track_h = (lay.viewport_h - lay.header_h - 14.0).max(24.0);
+    let track_col = if light {
+        Color::from_rgba8(15, 23, 42, 24)
+    } else {
+        Color::from_rgba8(255, 255, 255, 24)
+    };
+    let thumb_col = if light {
+        Color::from_rgba8(15, 23, 42, 92)
+    } else {
+        Color::from_rgba8(248, 250, 252, 108)
+    };
+    KitPainter::fill_rounded_rect(
+        frame.overlay,
+        RectF::new(track_x, track_y, 5.0, track_h),
+        2.5,
+        track_col,
+    );
+    let ratio = (lay.viewport_h / lay.content_height).clamp(0.08, 1.0);
+    let thumb_h = (track_h * ratio).clamp(28.0, track_h);
+    let frac = (lay.scroll_y / lay.max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track_y + (track_h - thumb_h) * frac;
+    KitPainter::fill_rounded_rect(
+        frame.overlay,
+        RectF::new(track_x, thumb_y, 5.0, thumb_h),
+        2.5,
+        thumb_col,
+    );
 }
 
 /// Layer 3（Transient Layer · 瞬态层）状态：光标、临时提示、拖动预览、过渡特效
@@ -160,25 +395,74 @@ pub fn render_gallery_page_all_three(
     let _ = render_gallery_page_transient(frame, transient);
 }
 
-/// Layer 1（Static Layer · 静态层）：背景、固定面板、静态装饰、固定文字
+/// Layer 1（Static Layer · 静态层）：背景、固定面板、静态装饰、固定文字与按需更新的交互控件
 pub fn render_gallery_page_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
-    draw_header(frame, cfg);
+    let lay = &cfg.layout;
+    let scrolled = lay.scroll_y > 0.5;
+
     match cfg.page {
-        GalleryPage::Controls => render_page_controls_static(frame),
-        GalleryPage::Overlays => render_page_overlays_static(frame),
-        GalleryPage::Surfaces => render_page_surfaces_static(frame),
+        GalleryPage::Controls => render_page_controls_static(frame, cfg),
+        GalleryPage::Overlays => render_page_overlays_static(frame, cfg),
+        GalleryPage::Surfaces => render_page_surfaces_static(frame, cfg),
         GalleryPage::Sweep => render_page_sweep_static(frame, cfg),
     }
+
+    // 裁剪落在内容可视带外或滑入吸顶页眉的静态玻璃面板
+    clip_panels_to_content_band(frame.panels, 0, lay.header_h, lay.viewport_h, scrolled);
+
+    // 若已向下滚动，先清空页眉带像素再绘制吸顶页眉，彻底阻断卡片文字穿透导航栏
+    if scrolled {
+        let strip_h = (lay.header_h.ceil() as u32).min(frame.overlay.height());
+        clear_top_strip(frame.underlay, strip_h);
+        clear_top_strip(frame.overlay, strip_h);
+    }
+
+    draw_header(frame, cfg);
+    draw_scrollbar(frame, lay);
 }
 
 /// Layer 2（Dynamic Layer · 动态层）：Sweep、波纹、悬停、按压、滚动和弹簧动画
 pub fn render_gallery_page_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
-    match cfg.page {
-        GalleryPage::Controls => render_page_controls_dynamic(frame, cfg.anim_t),
-        GalleryPage::Overlays => render_page_overlays_dynamic(frame, cfg.anim_t),
-        GalleryPage::Surfaces => render_page_surfaces_dynamic(frame, cfg.anim_t),
+    let lay = &cfg.layout;
+    let scrolled = lay.scroll_y > 0.5;
+    let panel_start = frame.panels.len();
+
+    // 滚动状态下保护吸顶页眉带像素：动态控件若半截滑入页眉带，渲染后立即恢复页眉带以维持精确裁剪与缓存一致性
+    let saved_header = if scrolled {
+        let strip_h = (lay.header_h.ceil() as u32).min(frame.overlay.height()) as usize;
+        let bytes = strip_h * frame.overlay.width() as usize * 4;
+        if bytes > 0 {
+            Some((
+                frame.underlay.data()[..bytes].to_vec(),
+                frame.overlay.data()[..bytes].to_vec(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let raw_dirty = match cfg.page {
+        GalleryPage::Controls => render_page_controls_dynamic(frame, cfg),
+        GalleryPage::Overlays => render_page_overlays_dynamic(frame, cfg),
+        GalleryPage::Surfaces => render_page_surfaces_dynamic(frame, cfg),
         GalleryPage::Sweep => render_page_sweep_dynamic(frame, cfg),
+    };
+
+    if let Some((hu, ho)) = saved_header {
+        let bytes = hu.len();
+        frame.underlay.data_mut()[..bytes].copy_from_slice(&hu);
+        frame.overlay.data_mut()[..bytes].copy_from_slice(&ho);
     }
+
+    clip_panels_to_content_band(frame.panels, panel_start, lay.header_h, lay.viewport_h, scrolled);
+
+    let min_y = if scrolled { lay.header_h } else { 0.0 };
+    raw_dirty
+        .into_iter()
+        .filter_map(|r| clip_rect_to_band(r, lay.viewport_w, min_y, lay.viewport_h))
+        .collect()
 }
 
 /// Layer 3（Transient Layer · 瞬态层）：光标、临时提示、拖动预览、过渡特效（严格绘制于动态层之上）
@@ -188,6 +472,8 @@ pub fn render_gallery_page_transient(
 ) -> Vec<RectF> {
     let mut dirty = Vec::new();
     let light = frame.palette.is_light();
+    let vw = frame.overlay.width() as f32;
+    let vh = frame.overlay.height() as f32;
 
     // 1. 拖动预览胶囊（独立浮于动态层与静态层之上）
     if let Some((rect, label)) = &tr.drag_preview {
@@ -242,35 +528,37 @@ pub fn render_gallery_page_transient(
         );
         KitPainter::fill_circle(frame.overlay, cx, cy, 3.2, core_col);
         dirty.push(RectF::new(cx - 16.0, cy - 16.0, 32.0, 32.0));
-
-        if let Some(tip) = &tr.tooltip {
-            let tw = (frame.painter.measure_text_width(tip, 11.5, true) + 22.0).clamp(80.0, 360.0);
-            let th = 26.0;
-            let tx = (cx + 18.0).min(1440.0 - tw - 12.0).max(12.0);
-            let ty = (cy - 34.0).max(12.0);
-            let tip_rect = RectF::new(tx, ty, tw, th);
-            let tip_bg = if light {
-                Color::from_rgba8(15, 23, 42, 220)
-            } else {
-                Color::from_rgba8(241, 245, 249, 228)
-            };
-            let tip_ink = if light {
-                Color::from_rgba8(248, 250, 252, 255)
-            } else {
-                Color::from_rgba8(15, 23, 42, 255)
-            };
-            KitPainter::fill_rounded_rect(frame.overlay, tip_rect, 13.0, tip_bg);
-            frame
-                .painter
-                .draw_text_centered(frame.overlay, tip, tip_rect, 11.5, true, tip_ink);
-            dirty.push(RectF::new(tx - 4.0, ty - 4.0, tw + 8.0, th + 8.0));
-        }
     }
 
-    // 3. 过渡特效微章（如页面切换过渡或脉冲提示）
+    if let Some(tip) = &tr.tooltip {
+        let (cx, cy) = tr.cursor_pos;
+        let tw = (frame.painter.measure_text_width(tip, 11.5, true) + 22.0)
+            .clamp(80.0, (vw - 24.0).clamp(120.0, 360.0));
+        let th = 26.0;
+        let tx = (cx + 18.0).min((vw - tw - 12.0).max(12.0)).max(12.0);
+        let ty = (cy - 34.0).clamp(12.0, (vh - th - 12.0).max(12.0));
+        let tip_rect = RectF::new(tx, ty, tw, th);
+        let tip_bg = if light {
+            Color::from_rgba8(15, 23, 42, 220)
+        } else {
+            Color::from_rgba8(241, 245, 249, 228)
+        };
+        let tip_ink = if light {
+            Color::from_rgba8(248, 250, 252, 255)
+        } else {
+            Color::from_rgba8(15, 23, 42, 255)
+        };
+        KitPainter::fill_rounded_rect(frame.overlay, tip_rect, 13.0, tip_bg);
+        frame
+            .painter
+            .draw_text_centered(frame.overlay, tip, tip_rect, 11.5, true, tip_ink);
+        dirty.push(RectF::new(tx - 4.0, ty - 4.0, tw + 8.0, th + 8.0));
+    }
+
+    // 3. 过渡特效微章（如页面切换过渡或脉冲提示，锚定在视口右下角）
     if tr.transition_alpha > 0.01 {
         let a = (tr.transition_alpha.clamp(0.0, 1.0) * 210.0).round() as u8;
-        let badge = RectF::new(1248.0, 846.0, 156.0, 24.0);
+        let badge = RectF::new((vw - 192.0).max(12.0), (vh - 54.0).max(12.0), 156.0, 24.0);
         KitPainter::fill_rounded_rect(
             frame.overlay,
             badge,
@@ -296,1232 +584,920 @@ pub fn render_gallery_page_transient(
     dirty
 }
 
-/// Page 1 静态层：Components #1..#6, #8..#10（静息/背景/渐变/静态控件，配合 RetainedLayerCache 仅构建一次）
-fn render_page_controls_static(frame: &mut GlassFrameBuilder) {
-    // --- Card 1: #1 GlassButton ---
-    let c1 = RectF::new(36.0, 76.0, 670.0, 260.0);
-    draw_section_card_bg(
-        frame,
-        c1,
-        "#1 GlassButton — Tint 0→1 · Square · Auto-Contrast · Press Light · Cohesion",
-        "Coral #FF6B35 calibration discs prove optical refraction; light tints auto-switch ink; Cohesion conducts press light",
-    );
+/// Page 1 静态层：Components #1..#6, #8..#10（静息/背景/渐变/交互式静态控件，配合 RetainedLayerCache 仅在变更时构建）
+fn render_page_controls_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
+    let lay = &cfg.layout;
+    let p1 = &lay.p1;
+    let stage = &cfg.stage;
 
-    let tints = [0.0f32, 0.25, 0.50, 0.75, 1.0];
-    for (i, &alpha) in tints.iter().enumerate() {
-        let bx = c1.x + 22.0 + i as f32 * 126.0;
-        let by = c1.y + 62.0;
-        let rect = RectF::new(bx, by, 112.0, 40.0);
-        let (cx, cy) = rect.center();
-        KitPainter::fill_circle(
-            frame.underlay,
-            cx,
-            cy,
-            25.0,
-            Color::from_rgba8(255, 107, 53, 245),
+    // --- Card 1: #1 GlassButton ---
+    if lay.is_card_visible(p1.c1) {
+        draw_section_card_bg(
+            frame,
+            p1.c1,
+            "#1 GlassButton — Tint 0→1 · Square · Auto-Contrast · Press Light · Cohesion",
+            "Click any button · Drag Pull · Coral #FF6B35 calibration discs prove optical refraction",
         );
-        let btn = GlassButton::clear(format!("Tint {alpha:.2}"), rect, ControlSize::Md, alpha);
-        btn.render(frame);
+
+        let disc_r = (p1.tint_btns[0].w * 0.22).clamp(18.0, 25.0);
+        for btn in &stage.tint_btns {
+            let (cx, cy) = btn.rect.center();
+            KitPainter::fill_circle(
+                frame.underlay,
+                cx,
+                cy,
+                disc_r,
+                Color::from_rgba8(255, 107, 53, 245),
+            );
+            btn.render(frame);
+        }
+
+        for btn in &stage.row2_btns {
+            btn.render(frame);
+        }
+
+        // Row 3: Neighbor Cohesion SDF Melt Bridge (with conducted press light) + Rubber-band Pull
+        let coh_bar_x = (p1.coh_l.x - 8.0).max(p1.c1.x + 12.0);
+        let coh_bar_right = (p1.coh_r.x + p1.coh_r.w + 8.0).min(p1.c1.x + p1.c1.w - 12.0);
+        let coh_bar = RectF::new(
+            coh_bar_x,
+            p1.coh_l.y + 10.0,
+            (coh_bar_right - coh_bar_x).max(40.0),
+            24.0,
+        );
+        KitPainter::fill_gradient_rounded_rect(
+            frame.underlay,
+            coh_bar,
+            12.0,
+            Point::from_xy(coh_bar.x, coh_bar.y),
+            Point::from_xy(coh_bar.x + coh_bar.w, coh_bar.y),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(14, 165, 233, 215)),
+                GradientStop::new(1.0, Color::from_rgba8(139, 92, 246, 215)),
+            ],
+        );
+        GlassButton::render_cohesion_pair(&stage.coh_l, &stage.coh_r, 24.0, frame);
+
+        let hint_x = p1.pulled.x + p1.pulled.w + 14.0;
+        let hint_w = p1.c1.x + p1.c1.w - 16.0 - hint_x;
+        if hint_w >= 80.0 {
+            frame.painter.draw_text_left(
+                frame.overlay,
+                "Cohesion conducts press light · Drag Pull",
+                hint_x,
+                p1.pulled.y + 14.0,
+                hint_w,
+                11.0,
+                false,
+                frame.palette.ink_secondary,
+            );
+        }
     }
 
-    // Row 2: Clear Play (Start icon) / Square Corners (End icon) / Tinted Blue / Light Mint Tint (auto dark ink) / Pressed glow
-    let play = GlassButton::clear(
-        "Play",
-        RectF::new(c1.x + 22.0, c1.y + 122.0, 102.0, 42.0),
-        ControlSize::Md,
-        0.08,
-    )
-    .with_icon(IconKind::Play);
-    play.render(frame);
-
-    let square = GlassButton::clear(
-        "Next",
-        RectF::new(c1.x + 136.0, c1.y + 122.0, 112.0, 42.0),
-        ControlSize::Md,
-        0.12,
-    )
-    .with_icon(IconKind::ArrowRight)
-    .with_icon_position(IconPosition::End)
-    .with_corner_radius(10.0);
-    square.render(frame);
-
-    let blue = GlassButton::tinted(
-        "Save",
-        RectF::new(c1.x + 260.0, c1.y + 122.0, 104.0, 42.0),
-        ControlSize::Md,
-        frame.palette.accent_blue,
-    );
-    blue.render(frame);
-
-    let light_mint = GlassButton::tinted(
-        "Auto Ink",
-        RectF::new(c1.x + 376.0, c1.y + 122.0, 116.0, 42.0),
-        ControlSize::Md,
-        [0.70, 0.96, 0.78],
-    );
-    light_mint.render(frame);
-
-    let mut pressed = GlassButton::clear(
-        "Pressed",
-        RectF::new(c1.x + 504.0, c1.y + 122.0, 144.0, 42.0),
-        ControlSize::Md,
-        0.10,
-    )
-    .with_icon(IconKind::Sparkles);
-    pressed.press_spring.snap(0.95);
-    pressed.press_local = (-18.0, -4.0);
-    pressed.render(frame);
-
-    // Row 3: Neighbor Cohesion SDF Melt Bridge (with conducted press light) + Rubber-band Pull
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        RectF::new(c1.x + 20.0, c1.y + 198.0, 266.0, 24.0),
-        12.0,
-        Point::from_xy(c1.x + 20.0, c1.y + 198.0),
-        Point::from_xy(c1.x + 286.0, c1.y + 198.0),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(14, 165, 233, 215)),
-            GradientStop::new(1.0, Color::from_rgba8(139, 92, 246, 215)),
-        ],
-    );
-    let mut coh_l = GlassButton::clear(
-        "Copy",
-        RectF::new(c1.x + 28.0, c1.y + 188.0, 112.0, 42.0),
-        ControlSize::Md,
-        0.08,
-    )
-    .with_icon(IconKind::Copy);
-    coh_l.press_spring.snap(0.85);
-    let coh_r = GlassButton::clear(
-        "Paste",
-        RectF::new(c1.x + 146.0, c1.y + 188.0, 112.0, 42.0),
-        ControlSize::Md,
-        0.08,
-    )
-    .with_icon(IconKind::Folder);
-    GlassButton::render_cohesion_pair(&coh_l, &coh_r, 24.0, frame);
-
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Cohesion conducts press light · Pull stretches",
-        c1.x + 398.0,
-        c1.y + 202.0,
-        262.0,
-        11.0,
-        false,
-        frame.palette.ink_secondary,
-    );
-
     // --- Card 2: #2 GlassActionButton & #3 GlassButtonGroup ---
-    let c2 = RectF::new(734.0, 76.0, 670.0, 260.0);
-    draw_section_card_bg(
-        frame,
-        c2,
-        "#2 GlassActionButton (Idle/Melt/Done/Error) & #3 GlassButtonGroup (H/V/Reveal)",
-        "Droplet glides & melts into pill; Error splits retry droplet; ButtonGroup supports Vertical, Reveal & Text slots",
-    );
+    if lay.is_card_visible(p1.c2) {
+        draw_section_card_bg(
+            frame,
+            p1.c2,
+            "#2 GlassActionButton (Idle/Melt/Done/Error) & #3 GlassButtonGroup (H/V/Reveal)",
+            "Click ActionButtons to run full 6-phase lifecycle · Click ButtonGroup items to press & reveal",
+        );
 
-    let act_idle = GlassActionButton::new(
-        "Deploy",
-        "Deploying…",
-        "Deployed",
-        RectF::new(c2.x + 20.0, c2.y + 62.0, 96.0, 38.0),
-    );
-    act_idle.render(frame);
+        stage.act_idle.render(frame);
+        stage.act_done.render(frame);
+        stage.act_err.render(frame);
 
-    let mut act_done = GlassActionButton::new(
-        "Deploy",
-        "Deploying…",
-        "Deployed",
-        RectF::new(c2.x + 332.0, c2.y + 62.0, 114.0, 38.0),
-    );
-    act_done.phase = ActionPhase::Done { elapsed: 0.22 };
-    act_done.render(frame);
+        for (r, cap) in [
+            (p1.act_idle, "Idle Droplet"),
+            (p1.act_melt, "SDF Melt Bridge"),
+            (p1.act_done, "Done + Burst"),
+            (p1.act_err, "Error Split Retry"),
+        ] {
+            let max_w = (p1.c2.x + p1.c2.w - 12.0 - r.x).max(60.0);
+            frame.painter.draw_text_left(
+                frame.overlay,
+                cap,
+                r.x + 2.0,
+                r.y + r.h + 6.0,
+                (r.w + 34.0).min(max_w),
+                10.5,
+                false,
+                frame.palette.ink_muted,
+            );
+        }
 
-    let mut act_err = GlassActionButton::new(
-        "Deploy",
-        "Deploying…",
-        "Deployed",
-        RectF::new(c2.x + 464.0, c2.y + 62.0, 108.0, 38.0),
-    )
-    .with_error_label("Retry");
-    act_err.phase = ActionPhase::Error { split: 1.0 };
-    act_err.render(frame);
-
-    for (lx, cap) in [
-        (c2.x + 32.0, "Idle Droplet"),
-        (c2.x + 184.0, "SDF Melt Bridge"),
-        (c2.x + 344.0, "Done + Burst"),
-        (c2.x + 474.0, "Error Split Retry"),
-    ] {
+        stage.bg_h.render(frame);
         frame.painter.draw_text_left(
             frame.overlay,
-            cap,
-            lx,
-            c2.y + 106.0,
-            136.0,
+            "Horizontal: Reveal label · Separator · Text slot · Press light",
+            p1.bg_h.x + 2.0,
+            p1.bg_h.y + p1.bg_h.h + 10.0,
+            p1.bg_h.w,
+            11.0,
+            false,
+            frame.palette.ink_muted,
+        );
+        stage.bg_v.render(frame);
+    }
+
+    // --- Row 2: Card A (#4 Tabs + #5 Badge) ---
+    if lay.is_card_visible(p1.ca) {
+        draw_section_card_bg(
+            frame,
+            p1.ca,
+            "#4 GlassTabs (H/V/Icons) & #5 GlassBadge",
+            "Click or drag Tabs (pure optical lens magnification) · Hover/click Badges",
+        );
+        stage.tabs_icons.render(frame);
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Mid-travel crystal lens (0.20x optical mag + stretch)",
+            p1.tabs_move.x + 2.0,
+            p1.tabs_move.y + p1.tabs_move.h + 8.0,
+            p1.tabs_move.w,
             10.5,
             false,
             frame.palette.ink_muted,
         );
+        stage.tabs_v.render(frame);
     }
 
-    // #3 ButtonGroup Horizontal (with Reveal + Separator + Text slot + pressed segment)
-    let mut bg_h = GlassButtonGroup::from_entries(
-        vec![
-            ButtonGroupEntry::Item {
-                icon: Some(IconKind::Copy),
-                label: "Copy".into(),
-                reveal_label: Some("Copied!".into()),
-                reveal_open: true,
-                reveal_progress: 1.0,
-                disabled: false,
-            },
-            ButtonGroupEntry::Separator,
-            ButtonGroupEntry::Text {
-                icon: None,
-                text: "v3.2".into(),
-            },
-            ButtonGroupEntry::Item {
-                icon: Some(IconKind::Share),
-                label: "Share".into(),
-                reveal_label: None,
-                reveal_open: false,
-                reveal_progress: 0.0,
-                disabled: false,
-            },
-            ButtonGroupEntry::Item {
-                icon: Some(IconKind::Archive),
-                label: "Save".into(),
-                reveal_label: None,
-                reveal_open: false,
-                reveal_progress: 0.0,
-                disabled: false,
-            },
-        ],
-        RectF::new(c2.x + 20.0, c2.y + 150.0, 488.0, 44.0),
-        Orientation::Horizontal,
-        ButtonVariant::Clear { tint: 0.14 },
-    );
-    bg_h.pressed_index = Some(3);
-    bg_h.press_spring.snap(0.92);
-    bg_h.render(frame);
+    // --- Row 2: Card B (#6 Slide + #10 Checkbox) ---
+    if lay.is_card_visible(p1.cb) {
+        draw_section_card_bg(
+            frame,
+            p1.cb,
+            "#6 GlassSlideToConfirm & #10 GlassCheckbox",
+            "Drag slider pills to confirm · Click Checkboxes to toggle",
+        );
+        KitPainter::fill_gradient_rounded_rect(
+            frame.underlay,
+            p1.slide_bare,
+            20.0,
+            Point::from_xy(p1.slide_bare.x, p1.slide_bare.y),
+            Point::from_xy(p1.slide_bare.x + p1.slide_bare.w, p1.slide_bare.y),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 225)),
+                GradientStop::new(0.5, Color::from_rgba8(168, 85, 247, 225)),
+                GradientStop::new(1.0, Color::from_rgba8(249, 115, 22, 225)),
+            ],
+        );
+        stage.slide_done.render(frame);
+        for cb_item in &stage.checkboxes {
+            cb_item.render(frame);
+        }
+    }
 
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Horizontal: Reveal label · Separator · Text slot · Press light",
-        c2.x + 22.0,
-        c2.y + 204.0,
-        480.0,
-        11.0,
-        false,
-        frame.palette.ink_muted,
-    );
+    // --- Row 2: Card C (#8 Slider + #9 Switch) ---
+    if lay.is_card_visible(p1.cc) {
+        draw_section_card_bg(
+            frame,
+            p1.cc,
+            "#8 GlassSlider / Range & #9 GlassSwitch",
+            "Click/drag Sliders & Range handles · Click Switches to toggle",
+        );
+        stage.sl_labeled.render(frame);
+        stage.sl_range.render(frame);
+        stage.sw_off.render(frame);
+        stage.sw_mid.render(frame);
+        stage.sw_labeled.render(frame);
 
-    // #3 ButtonGroup Vertical
-    let bg_v = GlassButtonGroup::from_entries(
-        vec![
-            ButtonGroupEntry::Item {
-                icon: Some(IconKind::Plus),
-                label: "Zoom +".into(),
-                reveal_label: None,
-                reveal_open: false,
-                reveal_progress: 0.0,
-                disabled: false,
-            },
-            ButtonGroupEntry::Separator,
-            ButtonGroupEntry::Item {
-                icon: Some(IconKind::Minus),
-                label: "Zoom -".into(),
-                reveal_label: None,
-                reveal_open: false,
-                reveal_progress: 0.0,
-                disabled: false,
-            },
-            ButtonGroupEntry::Item {
-                icon: Some(IconKind::Locate),
-                label: "Center".into(),
-                reveal_label: None,
-                reveal_open: false,
-                reveal_progress: 0.0,
-                disabled: false,
-            },
-        ],
-        RectF::new(c2.x + 530.0, c2.y + 126.0, 118.0, 118.0),
-        Orientation::Vertical,
-        ButtonVariant::Clear { tint: 0.16 },
-    );
-    bg_v.render(frame);
-
-    // --- Row 2: Three Cards (y = 354..616) ---
-    // Card A: #4 GlassTabs (H + V + Icons) & #5 GlassBadge (Clear + Colored + dotColor)
-    let ca = RectF::new(36.0, 354.0, 442.0, 262.0);
-    draw_section_card_bg(
-        frame,
-        ca,
-        "#4 GlassTabs (H/V/Icons) & #5 GlassBadge",
-        "Horizontal & Vertical magnifying lenses; Clear + Colored + dotColor Badges",
-    );
-
-    let tabs_icons = GlassTabs::from_options(
-        vec![
-            TabOption::with_icon("Grid", IconKind::Grid),
-            TabOption::with_icon("List", IconKind::List),
-            TabOption::with_icon("Rows", IconKind::Rows),
-        ],
-        RectF::new(ca.x + 20.0, ca.y + 62.0, 294.0, 42.0),
-        Orientation::Horizontal,
-        0,
-    );
-    tabs_icons.render(frame);
-
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Mid-travel crystal lens (0.08x mag + stretch)",
-        ca.x + 22.0,
-        ca.y + 170.0,
-        294.0,
-        10.5,
-        false,
-        frame.palette.ink_muted,
-    );
-
-    // Vertical GlassTabs
-    let mut tabs_v = GlassTabs::from_options(
-        vec![
-            TabOption::text("Day"),
-            TabOption::text("Week"),
-            TabOption::text("Year"),
-        ],
-        RectF::new(ca.x + 328.0, ca.y + 62.0, 94.0, 120.0),
-        Orientation::Vertical,
-        1,
-    );
-    tabs_v.press_spring.snap(0.85);
-    tabs_v.render(frame);
-
-    // Card B: #6 GlassSlideToConfirm (Fill / Bare+Mirror / Pending / Success) & #10 GlassCheckbox (Rounded / Circle)
-    let cb = RectF::new(498.0, 354.0, 444.0, 262.0);
-    draw_section_card_bg(
-        frame,
-        cb,
-        "#6 GlassSlideToConfirm & #10 GlassCheckbox",
-        "Shimmer, Bare+Mirror, Pending ring, Done; Rounded & Circle",
-    );
-
-    // Bare + Mirror track over full-height gradient pill (eliminates grey top/bottom shelf inside the thumb)
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        RectF::new(cb.x + 20.0, cb.y + 106.0, 404.0, 40.0),
-        20.0,
-        Point::from_xy(cb.x + 20.0, cb.y + 106.0),
-        Point::from_xy(cb.x + 424.0, cb.y + 106.0),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 225)),
-            GradientStop::new(0.5, Color::from_rgba8(168, 85, 247, 225)),
-            GradientStop::new(1.0, Color::from_rgba8(249, 115, 22, 225)),
-        ],
-    );
-
-    let mut s4_done = GlassSlideToConfirm::new(
-        "Confirmed",
-        RectF::new(cb.x + 230.0, cb.y + 156.0, 194.0, 38.0),
-    );
-    s4_done.set_progress(1.0, false);
-    s4_done.render(frame);
-
-    // #10 GlassCheckbox (Rounded Sm/Md + Circle Indigo + Pressed Circle)
-    let chk1 = GlassCheckbox::new((cb.x + 22.0, cb.y + 216.0), ControlSize::Sm, "Sm", true);
-    chk1.render(frame);
-    let chk2 = GlassCheckbox::new((cb.x + 98.0, cb.y + 214.0), ControlSize::Md, "Rounded", true);
-    chk2.render(frame);
-    let chk3 = GlassCheckbox::new((cb.x + 212.0, cb.y + 212.0), ControlSize::Lg, "Circle", true)
-        .with_shape(CheckboxShape::Circle)
-        .with_color(frame.palette.accent_indigo);
-    chk3.render(frame);
-    let mut chk4 = GlassCheckbox::new((cb.x + 324.0, cb.y + 212.0), ControlSize::Lg, "Held", true)
-        .with_shape(CheckboxShape::Circle)
-        .with_color(frame.palette.accent_orange);
-    chk4.press_spring.snap(0.88);
-    chk4.render(frame);
-
-    // Card C: #8 GlassSlider (Label+Value+Moon/Sun Icons + Range) & #9 GlassSwitch (Colors + Label/Desc)
-    let cc = RectF::new(962.0, 354.0, 442.0, 262.0);
-    draw_section_card_bg(
-        frame,
-        cc,
-        "#8 GlassSlider / Range & #9 GlassSwitch",
-        "Label+Value, Moon/Sun icons, crystal lens & Switch desc",
-    );
-
-    let sl_labeled = GlassSlider::single(
-        RectF::new(cc.x + 24.0, cc.y + 78.0, 394.0, 26.0),
-        0.64,
-        frame.palette.accent_blue,
-    )
-    .with_label("Brightness", true)
-    .with_end_icons(IconKind::Moon, IconKind::Sun);
-    sl_labeled.render(frame);
-
-    let mut sl_range = GlassSlider::range(
-        RectF::new(cc.x + 24.0, cc.y + 156.0, 394.0, 32.0),
-        0.22,
-        0.78,
-        frame.palette.accent_indigo,
-    );
-    sl_range.press_spring.snap(0.92);
-    sl_range.render(frame);
-
-    let sw_off = GlassSwitch::new(RectF::new(cc.x + 24.0, cc.y + 202.0, 62.0, 32.0), false);
-    sw_off.render(frame);
-
-    let mut sw_mid = GlassSwitch::new(RectF::new(cc.x + 106.0, cc.y + 202.0, 62.0, 32.0), true);
-    sw_mid.travel.value = 0.50;
-    sw_mid.press_spring.snap(1.0);
-    sw_mid.render(frame);
-
-    let sw_labeled = GlassSwitch::new(RectF::new(cc.x + 190.0, cc.y + 202.0, 62.0, 32.0), true)
-        .with_color(frame.palette.accent_indigo)
-        .with_label("RGB Dispersion", "Crystal edge", LabelSide::Right);
-    sw_labeled.render(frame);
-
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Off",
-        cc.x + 44.0,
-        cc.y + 238.0,
-        40.0,
-        10.5,
-        false,
-        frame.palette.ink_muted,
-    );
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Lens",
-        cc.x + 123.0,
-        cc.y + 238.0,
-        50.0,
-        10.5,
-        true,
-        frame.palette.ink_secondary,
-    );
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Off",
+            p1.sw_off.x + 20.0,
+            p1.sw_off.y + p1.sw_off.h + 4.0,
+            40.0,
+            10.5,
+            false,
+            frame.palette.ink_muted,
+        );
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Lens",
+            p1.sw_mid.x + 17.0,
+            p1.sw_mid.y + p1.sw_mid.h + 4.0,
+            50.0,
+            10.5,
+            true,
+            frame.palette.ink_secondary,
+        );
+    }
 
     // --- Row 3: Live Optical Refraction & Kinetic Calibration Bench (Static Backdrop) ---
-    let strip = RectF::new(36.0, 634.0, 1368.0, 238.0);
-    draw_section_card_bg(
-        frame,
-        strip,
-        "Live Optical Refraction & Kinetic Calibration Bench (Driven by --anim-t)",
-        "High-contrast Underlay spectrum rail proves real-time edge dispersion, center magnification & SDF melt bridges",
-    );
-
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        RectF::new(strip.x + 24.0, strip.y + 112.0, strip.w - 48.0, 34.0),
-        17.0,
-        Point::from_xy(strip.x + 24.0, strip.y + 112.0),
-        Point::from_xy(strip.x + strip.w - 24.0, strip.y + 112.0),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(255, 82, 82, 235)),
-            GradientStop::new(0.25, Color::from_rgba8(255, 179, 0, 235)),
-            GradientStop::new(0.50, Color::from_rgba8(34, 197, 94, 235)),
-            GradientStop::new(0.75, Color::from_rgba8(14, 165, 233, 235)),
-            GradientStop::new(1.0, Color::from_rgba8(139, 92, 246, 235)),
-        ],
-    );
-    for k in 0..22 {
-        let sx = strip.x + 54.0 + k as f32 * 60.0;
-        KitPainter::fill_rounded_rect(
-            frame.underlay,
-            RectF::new(sx, strip.y + 72.0, 8.0, 114.0),
-            4.0,
-            Color::from_rgba8(15, 23, 42, 46),
+    if lay.is_card_visible(p1.strip) {
+        draw_section_card_bg(
+            frame,
+            p1.strip,
+            "Live Optical Refraction & Kinetic Calibration Bench (Interactive + --anim-t)",
+            "Click or drag any bench control to take manual control over the high-contrast spectrum rail",
         );
+        for &rail in &p1.strip_rails {
+            KitPainter::fill_gradient_rounded_rect(
+                frame.underlay,
+                rail,
+                rail.h * 0.5,
+                Point::from_xy(rail.x, rail.y),
+                Point::from_xy(rail.x + rail.w, rail.y),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(255, 82, 82, 235)),
+                    GradientStop::new(0.25, Color::from_rgba8(255, 179, 0, 235)),
+                    GradientStop::new(0.50, Color::from_rgba8(34, 197, 94, 235)),
+                    GradientStop::new(0.75, Color::from_rgba8(14, 165, 233, 235)),
+                    GradientStop::new(1.0, Color::from_rgba8(139, 92, 246, 235)),
+                ],
+            );
+            let stripe_h = if p1.strip_two_rows { 76.0 } else { 114.0 };
+            let stripe_y = rail.y + (rail.h - stripe_h) * 0.5;
+            let mut sx = rail.x + 30.0;
+            let sx_max = rail.x + rail.w - 28.0;
+            while sx < sx_max {
+                KitPainter::fill_rounded_rect(
+                    frame.underlay,
+                    RectF::new(sx, stripe_y, 8.0, stripe_h),
+                    4.0,
+                    Color::from_rgba8(15, 23, 42, 46),
+                );
+                sx += 60.0;
+            }
+        }
     }
 }
 
-/// Page 1 动态层：仅绘制随 `t` 变化的液态玻璃交互控件并返回精确脏矩形集合
-fn render_page_controls_dynamic(frame: &mut GlassFrameBuilder, t: f32) -> Vec<RectF> {
-    let c1 = RectF::new(36.0, 76.0, 670.0, 260.0);
-    let c2 = RectF::new(734.0, 76.0, 670.0, 260.0);
-    let ca = RectF::new(36.0, 354.0, 442.0, 262.0);
-    let cb = RectF::new(498.0, 354.0, 444.0, 262.0);
-    let cc = RectF::new(962.0, 354.0, 442.0, 262.0);
-    let strip = RectF::new(36.0, 634.0, 1368.0, 238.0);
+/// Page 1 动态层：绘制运动/拖拽控件并返回精确脏矩形集合
+fn render_page_controls_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
+    let t = cfg.anim_t;
+    let lay = &cfg.layout;
+    let p1 = &lay.p1;
+    let stage = &cfg.stage;
     let mut dirty = Vec::with_capacity(10);
 
-    let mut pulled = GlassButton::clear(
-        "Pull",
-        RectF::new(c1.x + 292.0, c1.y + 188.0, 92.0, 42.0),
-        ControlSize::Md,
-        0.08,
-    )
-    .with_pull(true);
-    pulled.set_drag_delta(16.0 * (t * 2.2).sin().max(0.45), -4.0);
-    pulled.render(frame);
-    dirty.push(RectF::new(c1.x + 284.0, c1.y + 178.0, 114.0, 62.0));
+    if lay.is_card_visible(p1.c1) {
+        if stage.pulled_user_active {
+            stage.pulled.render(frame);
+            dirty.push(RectF::new(
+                p1.pulled.x - 32.0,
+                p1.pulled.y - 26.0,
+                p1.pulled.w + 64.0,
+                p1.pulled.h + 52.0,
+            ));
+        } else {
+            let mut pulled = stage.pulled.clone();
+            pulled.set_drag_delta(16.0 * (t * 2.2).sin().max(0.45), -4.0);
+            pulled.render(frame);
+            dirty.push(RectF::new(
+                p1.pulled.x - 16.0,
+                p1.pulled.y - 16.0,
+                p1.pulled.w + 48.0,
+                p1.pulled.h + 32.0,
+            ));
+        }
+    }
 
-    let mut act_melt = GlassActionButton::new(
-        "Deploy",
-        "Deploying…",
-        "Deployed",
-        RectF::new(c2.x + 178.0, c2.y + 62.0, 96.0, 38.0),
-    );
-    act_melt.phase = ActionPhase::Melting(0.32 + 0.12 * (t * 2.0).sin());
-    act_melt.press_spring.snap(0.80);
-    act_melt.render(frame);
-    dirty.push(RectF::new(c2.x + 170.0, c2.y + 56.0, 158.0, 50.0));
+    if lay.is_card_visible(p1.c2) {
+        if stage.act_melt_user {
+            stage.act_melt.render(frame);
+        } else {
+            let mut act_melt = stage.act_melt.clone();
+            act_melt.phase = ActionPhase::Melting(0.32 + 0.12 * (t * 2.0).sin());
+            act_melt.press_spring.snap(0.80);
+            act_melt.render(frame);
+        }
+        dirty.push(RectF::new(
+            p1.act_melt.x - 10.0,
+            p1.act_melt.y - 8.0,
+            p1.act_melt.w + 66.0,
+            p1.act_melt.h + 16.0,
+        ));
+    }
 
-    let mut tabs_move = GlassTabs::new(
-        vec!["Overview".into(), "Optics".into(), "Motion".into()],
-        RectF::new(ca.x + 20.0, ca.y + 120.0, 294.0, 42.0),
-        1,
-    );
-    tabs_move.thumb_pos.value = 0.72 + 0.55 * (t * 1.4).sin().abs();
-    tabs_move.thumb_pos.velocity = 3.2;
-    tabs_move.press_spring.snap(0.95);
-    tabs_move.render(frame);
-    dirty.push(RectF::new(ca.x + 14.0, ca.y + 112.0, 306.0, 56.0));
+    if lay.is_card_visible(p1.ca) {
+        if stage.tabs_move_user {
+            stage.tabs_move.render(frame);
+        } else {
+            let mut tabs_move = stage.tabs_move.clone();
+            tabs_move.thumb_pos.value = 0.72 + 0.55 * (t * 1.4).sin().abs();
+            tabs_move.thumb_pos.velocity = 3.2;
+            tabs_move.press_spring.snap(0.95);
+            tabs_move.render(frame);
+        }
+        dirty.push(RectF::new(
+            p1.tabs_move.x - 8.0,
+            p1.tabs_move.y - 8.0,
+            p1.tabs_move.w + 16.0,
+            p1.tabs_move.h + 16.0,
+        ));
 
-    let mut b1 = GlassBadge::new("LIQUID GLASS", RectF::new(ca.x + 20.0, ca.y + 206.0, 122.0, 28.0));
-    b1.marquee_offset = t * 44.0;
-    b1.render(frame);
+        if cfg.live_interactive {
+            for b in &stage.badges {
+                b.render(frame);
+            }
+        } else {
+            let speeds = [(44.0f32, 0.0f32), (52.0, 18.0), (38.0, 36.0)];
+            for (i, b_src) in stage.badges.iter().enumerate() {
+                let mut b = b_src.clone();
+                b.marquee_offset = t * speeds[i].0 + speeds[i].1;
+                b.render(frame);
+            }
+        }
+        let b_left = p1.badges[0].x - 6.0;
+        let b_right = p1.badges[2].x + p1.badges[2].w + 6.0;
+        dirty.push(RectF::new(
+            b_left,
+            p1.badges[0].y - 6.0,
+            b_right - b_left,
+            p1.badges[0].h + 12.0,
+        ));
+    }
 
-    let mut b2 = GlassBadge::colored(
-        "VULKAN 1.3",
-        RectF::new(ca.x + 156.0, ca.y + 206.0, 122.0, 28.0),
-        [0.95, 0.42, 0.14],
-        [1.0, 1.0, 1.0],
-    )
-    .with_dot_rgb([0.99, 0.90, 0.30]);
-    b2.marquee_offset = t * 52.0 + 18.0;
-    b2.render(frame);
+    if lay.is_card_visible(p1.cb) {
+        let mut s1 = stage.slide_fill.clone();
+        if !cfg.live_interactive {
+            s1.shimmer_phase = (t * 0.8) % 1.0;
+        }
+        s1.render(frame);
 
-    let mut b3 = GlassBadge::colored(
-        "WAYLAND V3",
-        RectF::new(ca.x + 292.0, ca.y + 206.0, 126.0, 28.0),
-        [0.36, 0.38, 0.94],
-        [1.0, 1.0, 1.0],
-    )
-    .with_dot_rgb([0.35, 0.92, 0.98]);
-    b3.marquee_offset = t * 38.0 + 36.0;
-    b3.render(frame);
-    dirty.push(RectF::new(ca.x + 16.0, ca.y + 202.0, 408.0, 36.0));
+        if stage.slide_bare_user {
+            stage.slide_bare.render(frame);
+        } else {
+            let mut s2 = stage.slide_bare.clone();
+            s2.set_progress(0.45 + 0.16 * (t * 1.6).sin(), true);
+            s2.press_spring.snap(0.95);
+            s2.shimmer_phase = (t * 0.8 + 0.35) % 1.0;
+            s2.render(frame);
+        }
 
-    let mut s1 = GlassSlideToConfirm::new(
-        "Slide to confirm",
-        RectF::new(cb.x + 20.0, cb.y + 56.0, 404.0, 40.0),
-    );
-    s1.shimmer_phase = (t * 0.8) % 1.0;
-    s1.render(frame);
+        if stage.slide_pend_user {
+            stage.slide_pend.render(frame);
+        } else {
+            let mut s3_pend = stage.slide_pend.clone();
+            s3_pend.set_pending(t * 2.5);
+            s3_pend.render(frame);
+        }
+        let s_top = p1.slide_fill.y - 6.0;
+        let s_bot = p1.slide_bare.y + p1.slide_bare.h + 6.0;
+        dirty.push(RectF::new(
+            p1.slide_fill.x - 6.0,
+            s_top,
+            p1.slide_fill.w + 12.0,
+            s_bot - s_top,
+        ));
+        dirty.push(RectF::new(
+            p1.slide_pend.x - 6.0,
+            p1.slide_pend.y - 6.0,
+            p1.slide_pend.w + 12.0,
+            p1.slide_pend.h + 12.0,
+        ));
+    }
 
-    let mut s2 = GlassSlideToConfirm::new(
-        "Bare + mirror drag",
-        RectF::new(cb.x + 20.0, cb.y + 106.0, 404.0, 40.0),
-    )
-    .with_bare_track(true);
-    s2.set_progress(0.45 + 0.16 * (t * 1.6).sin(), true);
-    s2.press_spring.snap(0.95);
-    s2.shimmer_phase = (t * 0.8 + 0.35) % 1.0;
-    s2.render(frame);
+    if lay.is_card_visible(p1.cc) {
+        if stage.sl_held_user {
+            stage.sl_held.render(frame);
+        } else {
+            let mut sl_held = stage.sl_held.clone();
+            sl_held.value = 0.56 + 0.12 * (t * 1.5).sin();
+            sl_held.press_spring.snap(1.0);
+            sl_held.velocity = 320.0;
+            sl_held.render(frame);
+        }
+        dirty.push(RectF::new(
+            p1.sl_held.x - 10.0,
+            p1.sl_held.y - 10.0,
+            p1.sl_held.w + 20.0,
+            p1.sl_held.h + 20.0,
+        ));
+    }
 
-    let mut s3_pend = GlassSlideToConfirm::new(
-        "Working…",
-        RectF::new(cb.x + 20.0, cb.y + 156.0, 194.0, 38.0),
-    );
-    s3_pend.set_pending(t * 2.5);
-    s3_pend.render(frame);
-    dirty.push(RectF::new(cb.x + 16.0, cb.y + 52.0, 412.0, 98.0));
-    dirty.push(RectF::new(cb.x + 16.0, cb.y + 152.0, 202.0, 46.0));
+    if lay.is_card_visible(p1.strip) {
+        if stage.k_btn_user {
+            stage.k_btn.render(frame);
+        } else {
+            let mut k_btn = stage.k_btn.clone();
+            k_btn.hover_wobble.x.value = 1.0 + 0.04 * (t * 3.0).sin();
+            k_btn.hover_wobble.y.value = 1.0 + 0.04 * (t * 2.2 - 0.8).sin();
+            k_btn.render(frame);
+        }
 
-    let mut sl_held = GlassSlider::single(
-        RectF::new(cc.x + 24.0, cc.y + 114.0, 394.0, 34.0),
-        0.56 + 0.12 * (t * 1.5).sin(),
-        frame.palette.accent_orange,
-    );
-    sl_held.press_spring.snap(1.0);
-    sl_held.velocity = 320.0;
-    sl_held.render(frame);
-    dirty.push(RectF::new(cc.x + 18.0, cc.y + 108.0, 406.0, 46.0));
+        if stage.k_act_user {
+            stage.k_act.render(frame);
+        } else {
+            let mut k_act = stage.k_act.clone();
+            k_act.phase = ActionPhase::Pending(t * 2.6);
+            k_act.render(frame);
+        }
 
-    let mut k_btn = GlassButton::clear(
-        "Crystal XL",
-        RectF::new(strip.x + 48.0, strip.y + 98.0, 196.0, 64.0),
-        ControlSize::Xl,
-        0.04,
-    )
-    .with_icon(IconKind::Play)
-    .with_tempo(GlassTempo::Quick);
-    k_btn.hover_wobble.x.value = 1.0 + 0.04 * (t * 3.0).sin();
-    k_btn.hover_wobble.y.value = 1.0 + 0.04 * (t * 2.2 - 0.8).sin();
-    k_btn.render(frame);
+        if stage.k_tabs_user {
+            stage.k_tabs.render(frame);
+        } else {
+            let mut k_tabs = stage.k_tabs.clone();
+            k_tabs.thumb_pos.value = 1.0 + 0.85 * (t * 1.8).sin();
+            k_tabs.thumb_pos.velocity = 2.8 * (t * 1.8).cos();
+            k_tabs.press_spring.snap(0.95);
+            k_tabs.render(frame);
+        }
 
-    let mut k_act = GlassActionButton::new(
-        "Deploy",
-        "Deploying…",
-        "Deployed",
-        RectF::new(strip.x + 286.0, strip.y + 106.0, 148.0, 48.0),
-    );
-    k_act.phase = ActionPhase::Pending(t * 2.6);
-    k_act.render(frame);
+        if stage.k_slider_user {
+            stage.k_slider.render(frame);
+        } else {
+            let mut k_slider = stage.k_slider.clone();
+            k_slider.value = 0.5 + 0.32 * (t * 1.6).sin();
+            k_slider.press_spring.snap(1.0);
+            k_slider.velocity = 400.0 * (t * 1.6).cos();
+            k_slider.render(frame);
+        }
 
-    let mut k_tabs = GlassTabs::new(
-        vec!["Prism".into(), "Dome".into(), "Caustic".into()],
-        RectF::new(strip.x + 484.0, strip.y + 104.0, 310.0, 50.0),
-        1,
-    );
-    k_tabs.thumb_pos.value = 1.0 + 0.85 * (t * 1.8).sin();
-    k_tabs.thumb_pos.velocity = 2.8 * (t * 1.8).cos();
-    k_tabs.press_spring.snap(0.95);
-    k_tabs.render(frame);
+        if stage.k_sw_user {
+            stage.k_sw.render(frame);
+        } else {
+            let mut k_sw = stage.k_sw.clone();
+            k_sw.travel.value = 0.5 + 0.42 * (t * 1.8).sin();
+            k_sw.press_spring.snap(0.95);
+            k_sw.render(frame);
+        }
 
-    let mut k_slider = GlassSlider::single(
-        RectF::new(strip.x + 834.0, strip.y + 112.0, 260.0, 36.0),
-        0.5 + 0.32 * (t * 1.6).sin(),
-        frame.palette.accent_blue,
-    );
-    k_slider.press_spring.snap(1.0);
-    k_slider.velocity = 400.0 * (t * 1.6).cos();
-    k_slider.render(frame);
+        if cfg.live_interactive {
+            stage.k_badge.render(frame);
+        } else {
+            let mut k_badge = stage.k_badge.clone();
+            k_badge.marquee_offset = t * 56.0;
+            k_badge.render(frame);
+        }
 
-    let mut k_sw = GlassSwitch::new(RectF::new(strip.x + 1134.0, strip.y + 110.0, 82.0, 40.0), true);
-    k_sw.travel.value = 0.5 + 0.42 * (t * 1.8).sin();
-    k_sw.press_spring.snap(0.95);
-    k_sw.render(frame);
+        let status_y = p1.strip.y + p1.strip.h - 32.0;
+        frame.painter.draw_text_left(
+            frame.overlay,
+            &format!(
+                "Interactive Stage: anim_t = {:.2}s  |  Single Instanced Vulkan 1.3 Draw  |  [1-4] Pages · [T] Theme · [F11] Fullscreen",
+                t
+            ),
+            p1.strip.x + 24.0,
+            status_y,
+            (p1.strip.w - 48.0).max(200.0),
+            12.0,
+            false,
+            frame.palette.ink_secondary,
+        );
+        dirty.push(RectF::new(
+            p1.strip.x + 12.0,
+            p1.strip.y + 56.0,
+            p1.strip.w - 24.0,
+            p1.strip.h - 62.0,
+        ));
+    }
 
-    let mut k_badge = GlassBadge::new(
-        "1:1 PARITY 21/21",
-        RectF::new(strip.x + 1236.0, strip.y + 115.0, 108.0, 30.0),
-    );
-    k_badge.text_rgb = Some([1.0, 1.0, 1.0]);
-    k_badge.dot_rgb = Some([0.76, 0.94, 1.0]);
-    k_badge.tint = 0.06;
-    k_badge.marquee_offset = t * 56.0;
-    k_badge.render(frame);
-
-    frame.painter.draw_text_left(
-        frame.overlay,
-        &format!(
-            "Deterministic keyframe: anim_t = {:.2}s  |  Single Instanced Vulkan 1.3 Draw  |  GlassTempo Default & Quick",
-            t
-        ),
-        strip.x + 24.0,
-        strip.y + 206.0,
-        880.0,
-        12.0,
-        false,
-        frame.palette.ink_secondary,
-    );
-    dirty.push(RectF::new(strip.x + 36.0, strip.y + 88.0, strip.w - 56.0, 86.0));
-    dirty.push(RectF::new(strip.x + 20.0, strip.y + 200.0, 890.0, 24.0));
     dirty
 }
 
-/// Page 2 静态层：Components #11..#16, #18（静息控件、背景卡片、渐变与标尺）
-fn render_page_overlays_static(frame: &mut GlassFrameBuilder) {
-    // --- Top Row (y = 76..464, 4 columns) ---
-    // Col 1: #11 GlassSelect (static bg + gradient calibration bar + closed placeholder)
-    let c1 = RectF::new(36.0, 76.0, 322.0, 388.0);
-    draw_section_card_bg(
-        frame,
-        c1,
-        "#11 GlassSelect",
-        "Stretch→Parted neck + recoil, label & disabled item",
-    );
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        RectF::new(c1.x + 18.0, c1.y + 172.0, c1.w - 36.0, 28.0),
-        14.0,
-        Point::from_xy(c1.x + 18.0, c1.y + 172.0),
-        Point::from_xy(c1.x + c1.w - 18.0, c1.y + 172.0),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 210)),
-            GradientStop::new(1.0, Color::from_rgba8(129, 140, 248, 210)),
-        ],
-    );
+/// Page 2 静态层：Components #11..#16, #18（静息与点击切换的弹层/菜单/表单/手风琴）
+fn render_page_overlays_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
+    let lay = &cfg.layout;
+    let p2 = &lay.p2;
+    let stage = &cfg.stage;
 
-    let sel_closed = GlassSelect::with_options(
-        RectF::new(c1.x + 28.0, c1.y + 328.0, 266.0, 38.0),
-        vec![SelectOption::new("Default"), SelectOption::new("Quick")],
-        None,
-        false,
-    )
-    .with_label("Motion Tempo", "Select a tempo…");
-    sel_closed.render(frame);
+    if lay.is_card_visible(p2.c1) {
+        draw_section_card_bg(
+            frame,
+            p2.c1,
+            "#11 GlassSelect",
+            "Click triggers to open/select · Stretch→Parted neck",
+        );
+        KitPainter::fill_gradient_rounded_rect(
+            frame.underlay,
+            RectF::new(p2.c1.x + 18.0, p2.c1.y + 172.0, p2.c1.w - 36.0, 28.0),
+            14.0,
+            Point::from_xy(p2.c1.x + 18.0, p2.c1.y + 172.0),
+            Point::from_xy(p2.c1.x + p2.c1.w - 18.0, p2.c1.y + 172.0),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 210)),
+                GradientStop::new(1.0, Color::from_rgba8(129, 140, 248, 210)),
+            ],
+        );
+        stage.sel_closed.render(frame);
+    }
 
-    // Col 2: #12 GlassDropdownMenu (OverCenter morph + disabled + destructive)
-    let c2 = RectF::new(378.0, 76.0, 322.0, 388.0);
-    draw_section_card_bg(
-        frame,
-        c2,
-        "#12 GlassDropdownMenu",
-        "OverCenter & Stretch + disabled & destructive",
-    );
-    KitPainter::fill_circle(
-        frame.underlay,
-        c2.x + 230.0,
-        c2.y + 240.0,
-        56.0,
-        Color::from_rgba8(255, 107, 53, 195),
-    );
-    let mut dd = GlassDropdownMenu::new(
-        "Layer Actions",
-        RectF::new(c2.x + 28.0, c2.y + 184.0, 266.0, 38.0),
-        vec![
-            DropdownItem::new(IconKind::Copy, "Duplicate Layer"),
-            DropdownItem::new(IconKind::Share, "Export Spec JSON"),
-            DropdownItem::new(IconKind::Archive, "Save Glass Preset"),
-            DropdownItem {
-                icon: IconKind::Pencil,
-                label: "Edit Shader (Locked)".into(),
-                destructive: false,
-                disabled: true,
-                separator_before: false,
-            },
-            DropdownItem::destructive(IconKind::Trash, "Delete Layer", true),
-        ],
-        true,
-    )
-    .with_opening(DropdownOpening::OverCenter {
-        from: PopupFrom::Bottom,
-    });
-    dd.hovered = Some(1);
-    dd.render(frame);
+    if lay.is_card_visible(p2.c2) {
+        draw_section_card_bg(
+            frame,
+            p2.c2,
+            "#12 GlassDropdownMenu",
+            "Click to open/close & select actions",
+        );
+        KitPainter::fill_circle(
+            frame.underlay,
+            p2.c2.x + p2.c2.w * 0.71,
+            p2.c2.y + 240.0,
+            56.0,
+            Color::from_rgba8(255, 107, 53, 195),
+        );
+        stage.dropdown.render(frame);
+    }
 
-    // Col 3: #13 GlassPopover (Morph + Description + Quiet/Solid GlassPopoverClose Actions)
-    let c3 = RectF::new(720.0, 76.0, 322.0, 388.0);
-    draw_section_card_bg(
-        frame,
-        c3,
-        "#13 GlassPopover",
-        "OverCenter/Edge morph & Quiet/Solid actions",
-    );
-    KitPainter::fill_circle(
-        frame.underlay,
-        c3.x + 76.0,
-        c3.y + 280.0,
-        56.0,
-        Color::from_rgba8(34, 197, 94, 185),
-    );
-    let pop_closed = GlassPopover::new(
-        "Open Popover",
-        "Optics",
-        vec![],
-        RectF::new(c3.x + 28.0, c3.y + 62.0, 148.0, 38.0),
-        (266.0, 196.0),
-        false,
-    );
-    pop_closed.render(frame);
+    if lay.is_card_visible(p2.c3) {
+        draw_section_card_bg(
+            frame,
+            p2.c3,
+            "#13 GlassPopover",
+            "Click triggers & Cancel/Apply to morph open/close",
+        );
+        KitPainter::fill_circle(
+            frame.underlay,
+            p2.c3.x + p2.c3.w * 0.24,
+            p2.c3.y + 280.0,
+            56.0,
+            Color::from_rgba8(34, 197, 94, 185),
+        );
+        stage.pop_closed.render(frame);
+        stage.pop_open.render(frame);
+    }
 
-    let pop_open = GlassPopover::with_actions(
-        "Inspect",
-        Some(IconKind::Sliders),
-        "Refraction Preset",
-        "Tune bevel, frost blur, and RGB dispersion live on Vulkan 1.3.",
-        vec![
-            PopoverAction {
-                label: "Cancel".into(),
-                icon: None,
-                solid: false,
-            },
-            PopoverAction {
-                label: "Apply".into(),
-                icon: Some(IconKind::Check),
-                solid: true,
-            },
-        ],
-        RectF::new(c3.x + 86.0, c3.y + 210.0, 148.0, 38.0),
-        (266.0, 212.0),
-        true,
-    );
-    pop_open.render(frame);
+    if lay.is_card_visible(p2.c4) {
+        draw_section_card_bg(
+            frame,
+            p2.c4,
+            "#14 GlassMenu",
+            "Click Checkbox / Light-Dark Theme Radio / Submenu",
+        );
+        KitPainter::fill_gradient_rounded_rect(
+            frame.underlay,
+            RectF::new(p2.c4.x + 16.0, p2.c4.y + 224.0, p2.c4.w - 32.0, 44.0),
+            22.0,
+            Point::from_xy(p2.c4.x + 16.0, p2.c4.y + 224.0),
+            Point::from_xy(p2.c4.x + p2.c4.w - 16.0, p2.c4.y + 224.0),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(236, 72, 153, 185)),
+                GradientStop::new(1.0, Color::from_rgba8(59, 130, 246, 185)),
+            ],
+        );
+        stage.menu.render(frame);
+    }
 
-    // Col 4: #14 GlassMenu (4-side Grow trigger + Checkbox + Radio + open floating Submenu + Destructive)
-    let c4 = RectF::new(1062.0, 76.0, 342.0, 388.0);
-    draw_section_card_bg(
-        frame,
-        c4,
-        "#14 GlassMenu",
-        "4-side Grow + Checkbox/Radio + floating Submenu",
-    );
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        RectF::new(c4.x + 16.0, c4.y + 224.0, c4.w - 32.0, 44.0),
-        22.0,
-        Point::from_xy(c4.x + 16.0, c4.y + 224.0),
-        Point::from_xy(c4.x + c4.w - 16.0, c4.y + 224.0),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(236, 72, 153, 185)),
-            GradientStop::new(1.0, Color::from_rgba8(59, 130, 246, 185)),
-        ],
-    );
-    let mut menu = GlassMenu::with_trigger(
-        RectF::new(c4.x + 14.0, c4.y + 58.0, 96.0, 34.0),
-        IconKind::Ellipsis,
-        "Menu",
-        RectF::new(c4.x + 14.0, c4.y + 98.0, 178.0, 274.0),
-        PopupSide::Bottom,
-        vec![
-            MenuEntry::Section("DISPLAY".into()),
-            MenuEntry::Checkbox {
-                label: "Dispersion".into(),
-                checked: true,
-            },
-            MenuEntry::Checkbox {
-                label: "Live Mip".into(),
-                checked: true,
-            },
-            MenuEntry::Divider,
-            MenuEntry::Section("THEME".into()),
-            MenuEntry::Radio {
-                label: "Light".into(),
-                selected: true,
-            },
-            MenuEntry::Radio {
-                label: "Dark".into(),
-                selected: false,
-            },
-            MenuEntry::Submenu {
-                icon: IconKind::Layers,
-                label: "Presets".into(),
-                items: vec!["Clear".into(), "Tinted".into(), "Crystal".into()],
-                open: true,
-            },
-            MenuEntry::Divider,
-            MenuEntry::Destructive {
-                icon: IconKind::Trash,
-                label: "Reset All".into(),
-            },
-        ],
-        true,
-    );
-    menu.hovered_index = Some(1);
-    menu.render(frame);
+    if lay.is_card_visible(p2.b1) {
+        draw_section_card_bg(
+            frame,
+            p2.b1,
+            "#15 GlassSearch",
+            "Click bar or 4 layer droplets to toggle query & filters",
+        );
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Idle: click bar to type or click 4 trailing layer droplets",
+            p2.b1.x + 22.0,
+            p2.srch_idle.y + p2.srch_idle.h + 6.0,
+            (p2.b1.w - 44.0).max(160.0),
+            10.5,
+            false,
+            frame.palette.ink_muted,
+        );
+        stage.srch_active.render(frame);
+    }
 
-    // --- Bottom Row (y = 482..874, 3 columns) ---
-    // Col 1: #15 GlassSearch (static label + expanded search result list)
-    let b1 = RectF::new(36.0, 482.0, 442.0, 392.0);
-    draw_section_card_bg(
-        frame,
-        b1,
-        "#15 GlassSearch",
-        "4 layer-icon SDF droplets retract on type; inline autocomplete + filter chips",
-    );
-    let layers = vec![
-        SearchLayer::new("Mail", IconKind::Mail),
-        SearchLayer::new("People", IconKind::Users),
-        SearchLayer::new("Files", IconKind::Folder),
-        SearchLayer::new("Actions", IconKind::Zap),
-    ];
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Idle: 4 layer-icon droplets bud off right edge",
-        b1.x + 22.0,
-        b1.y + 104.0,
-        380.0,
-        10.5,
-        false,
-        frame.palette.ink_muted,
-    );
+    if lay.is_card_visible(p2.b2) {
+        draw_section_card_bg(
+            frame,
+            p2.b2,
+            "#16 GlassInput",
+            "Click inputs to focus · Click × clear droplet · Click Error to shake",
+        );
+        stage.inp_adorn.render(frame);
+        stage.inp_typed.render(frame);
+    }
 
-    let mut srch_active = GlassSearch::new(
-        RectF::new(b1.x + 20.0, b1.y + 132.0, 400.0, 40.0),
-        "Search…",
-        "liq",
-        vec![
-            (IconKind::Sparkles, "LiquidGlassRenderer".into(), "Vulkan 1.3".into()),
-            (IconKind::Layers, "BackdropMipPyramid".into(), "13-Tap".into()),
-            (IconKind::Zap, "GlassSweep Pass 5".into(), "Shader".into()),
-        ],
-    )
-    .with_layers(layers)
-    .with_completion("liquid glass");
-    srch_active.active_layer = Some(2);
-    srch_active.render(frame);
+    if lay.is_card_visible(p2.b3) {
+        draw_section_card_bg(
+            frame,
+            p2.b3,
+            "#18 GlassAccordion — Compact Pills & Bouncing Tiles",
+            "Click any Pill/Tile row or ↑/↓/× nav discs to expand & collapse",
+        );
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Compact Pills + Nav Discs",
+            p2.acc_pills_origin.0 + 2.0,
+            p2.b3.y + 56.0,
+            p2.acc_pills_w,
+            11.0,
+            true,
+            frame.palette.ink_secondary,
+        );
+        stage.acc_pills.render(frame);
 
-    // Col 2: #16 GlassInput (static Adornments + Focused Clear Droplet; shaking Error input is dynamic)
-    let b2 = RectF::new(498.0, 482.0, 444.0, 392.0);
-    draw_section_card_bg(
-        frame,
-        b2,
-        "#16 GlassInput",
-        "Start/End adornments, pinched × clear droplet, 2px shake & floating Error pill",
-    );
-
-    let inp_adorn = GlassInput::new(
-        RectF::new(b2.x + 24.0, b2.y + 78.0, 396.0, 40.0),
-        "username",
-        "design",
-        false,
-    )
-    .with_label("Handle (Start Icon + End Suffix)")
-    .with_start(InputAdornment::Icon(IconKind::Users))
-    .with_end(InputAdornment::Text("@glass.dev".into()))
-    .with_clearable(false);
-    inp_adorn.render(frame);
-
-    let mut inp_typed = GlassInput::new(
-        RectF::new(b2.x + 24.0, b2.y + 158.0, 396.0, 40.0),
-        "Email",
-        "hello@liquidglass.dev",
-        false,
-    )
-    .with_label("Email (Focused + Pinched × Clear Droplet)")
-    .with_start(InputAdornment::Icon(IconKind::Mail));
-    inp_typed.focused = true;
-    inp_typed.clear_drop_spring.snap(1.0);
-    inp_typed.render(frame);
-
-    // Col 3: #18 GlassAccordion (Compact Pills + Prev/Next/Close & Bouncing Tiles)
-    let b3 = RectF::new(962.0, 482.0, 442.0, 392.0);
-    draw_section_card_bg(
-        frame,
-        b3,
-        "#18 GlassAccordion — Compact Pills & Bouncing Tiles",
-        "Compact Pills + nav discs; bouncing Tiles with 4-corner SDF",
-    );
-
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Compact Pills + Nav Discs",
-        b3.x + 20.0,
-        b3.y + 56.0,
-        186.0,
-        11.0,
-        true,
-        frame.palette.ink_secondary,
-    );
-    let acc_pills = GlassAccordion::new(
-        AccordionVariant::Pills,
-        (b3.x + 18.0, b3.y + 88.0),
-        196.0,
-        vec![
-            ("Refraction", "Real Snell displacement bends underlay shapes.", true),
-            ("Dispersion", "RGB edge offset along bevel normals.", false),
-            ("Cohesion", "Smooth-min SDF bridges merge nearby glass.", false),
-        ],
-    )
-    .with_pill_nav(true);
-    acc_pills.render(frame);
-
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Bouncing Tiles (4-Corner SDF)",
-        b3.x + 226.0,
-        b3.y + 56.0,
-        198.0,
-        11.0,
-        true,
-        frame.palette.ink_secondary,
-    );
-    let acc_tiles = GlassAccordion::new(
-        AccordionVariant::Tiles,
-        (b3.x + 226.0, b3.y + 88.0),
-        198.0,
-        vec![
-            ("Wayland v3", "Atomic zero-lag glass protocol.", false),
-            ("Vulkan 1.3", "Single instanced SDF shader.", true),
-            ("13-Tap Mip", "Half-res dual Kawase pyramid.", false),
-            ("60-120 Hz", "Analytical spring kinematics.", false),
-        ],
-    )
-    .with_bounce(true);
-    acc_tiles.render(frame);
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Bouncing Tiles (4-Corner SDF)",
+            p2.acc_tiles_origin.0,
+            p2.b3.y + 56.0,
+            p2.acc_tiles_w,
+            11.0,
+            true,
+            frame.palette.ink_secondary,
+        );
+        stage.acc_tiles.render(frame);
+    }
 }
 
-/// Page 2 动态层：仅绘制受 `anim_t` 驱动的 `sel_open` / `srch_idle` / `inp_err` 并返回精确脏矩形
-fn render_page_overlays_dynamic(frame: &mut GlassFrameBuilder, t: f32) -> Vec<RectF> {
+/// Page 2 动态层：绘制 `sel_open` / `srch_idle` / `inp_err` 并返回精确脏矩形
+fn render_page_overlays_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
+    let t = cfg.anim_t;
+    let lay = &cfg.layout;
+    let p2 = &lay.p2;
+    let stage = &cfg.stage;
     let mut dirty = Vec::with_capacity(3);
-    let c1 = RectF::new(36.0, 76.0, 322.0, 388.0);
-    let b1 = RectF::new(36.0, 482.0, 442.0, 392.0);
-    let b2 = RectF::new(498.0, 482.0, 444.0, 392.0);
 
-    let mut sel_open = GlassSelect::with_options(
-        RectF::new(c1.x + 28.0, c1.y + 78.0, 266.0, 38.0),
-        vec![
-            SelectOption::new("Vulkan 1.3 Dynamic"),
-            SelectOption::new("Wayland Direct DRM"),
-            SelectOption::disabled("Legacy OpenGL (Off)"),
-            SelectOption::new("13-Tap Compute Mip"),
-        ],
-        Some(0),
-        true,
-    )
-    .with_label("Render Backend", "Choose backend");
-    sel_open.open_spring.value = (0.80 + 0.08 * (t * 1.5).sin()).clamp(0.72, 0.90);
-    sel_open.hovered_option = Some(1);
-    sel_open.render(frame);
-    dirty.push(RectF::new(c1.x + 20.0, c1.y + 50.0, 282.0, 238.0));
+    if lay.is_card_visible(p2.c1) {
+        if stage.sel_open_user {
+            stage.sel_open.render(frame);
+        } else {
+            let mut sel_open = stage.sel_open.clone();
+            sel_open.open_spring.value = (0.80 + 0.08 * (t * 1.5).sin()).clamp(0.72, 0.90);
+            sel_open.render(frame);
+        }
+        dirty.push(RectF::new(
+            p2.sel_open.x - 10.0,
+            p2.sel_open.y - 28.0,
+            p2.sel_open.w + 20.0,
+            246.0,
+        ));
+    }
 
-    let layers = vec![
-        SearchLayer::new("Mail", IconKind::Mail),
-        SearchLayer::new("People", IconKind::Users),
-        SearchLayer::new("Files", IconKind::Folder),
-        SearchLayer::new("Actions", IconKind::Zap),
-    ];
-    let mut srch_idle = GlassSearch::new(
-        RectF::new(b1.x + 20.0, b1.y + 58.0, 400.0, 40.0),
-        "Search components…",
-        "",
-        vec![],
-    )
-    .with_layers(layers);
-    srch_idle.pulse_phase = t * 3.0;
-    srch_idle.render(frame);
-    dirty.push(RectF::new(b1.x + 14.0, b1.y + 53.0, 412.0, 47.0));
+    if lay.is_card_visible(p2.b1) {
+        let mut srch_idle = stage.srch_idle.clone();
+        srch_idle.pulse_phase = t * 3.0;
+        srch_idle.render(frame);
+        let srch_h =
+            if !stage.srch_idle.query.is_empty() || stage.srch_idle.expand_spring.value > 0.02 {
+                196.0
+            } else {
+                50.0
+            };
+        dirty.push(RectF::new(
+            p2.srch_idle.x - 8.0,
+            p2.srch_idle.y - 6.0,
+            p2.srch_idle.w + 16.0,
+            srch_h,
+        ));
+    }
 
-    let mut inp_err = GlassInput::new(
-        RectF::new(b2.x + 24.0, b2.y + 240.0, 396.0, 40.0),
-        "API Token",
-        "bad_token_99",
-        true,
-    )
-    .with_label("API Token (Invalid Shake + Floating Error Pill)")
-    .with_error_message("Token must begin with lg_live_");
-    inp_err.shake_progress = 0.20 + 0.35 * (t * 2.0).sin().abs();
-    inp_err.clear_drop_spring.snap(0.62);
-    inp_err.render(frame);
-    dirty.push(RectF::new(b2.x + 14.0, b2.y + 212.0, 428.0, 114.0));
+    if lay.is_card_visible(p2.b2) {
+        if stage.inp_err_user {
+            stage.inp_err.render(frame);
+        } else {
+            let mut inp_err = stage.inp_err.clone();
+            inp_err.shake_progress = 0.20 + 0.35 * (t * 2.0).sin().abs();
+            inp_err.clear_drop_spring.snap(0.62);
+            inp_err.render(frame);
+        }
+        dirty.push(RectF::new(
+            p2.inp_err.x - 16.0,
+            p2.inp_err.y - 28.0,
+            p2.inp_err.w + 32.0,
+            118.0,
+        ));
+    }
 
     dirty
 }
 
 /// Page 3 静态层：Components #7/#17/#19/#20 卡片底板、Toasters 与双 GlassDialog 复杂渐变舞台
-fn render_page_surfaces_static(frame: &mut GlassFrameBuilder) {
-    // --- Left Top: #7 GlassCard 背景卡片（跑马灯与 3 枚动态卡片在动态层绘制） ---
-    let c_cards = RectF::new(36.0, 76.0, 668.0, 270.0);
-    draw_section_card_bg(
-        frame,
-        c_cards,
-        "#7 GlassCard — Weather · Activity Ring · Batteries over Scrolling Pill Marquee",
-        "Two counter-scrolling edge-faded pill rows flow beneath convex glass rims for live refraction proof",
-    );
+fn render_page_surfaces_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
+    let lay = &cfg.layout;
+    let p3 = &lay.p3;
+    let stage = &cfg.stage;
 
-    // --- Left Middle: #20 GlassDateReel 背景卡片（双滚轮在动态层绘制） ---
-    let c_reel = RectF::new(36.0, 360.0, 668.0, 286.0);
-    draw_section_card_bg(
-        frame,
-        c_reel,
-        "#20 GlassDateReel — 5-Wheel DateTime & 3-Wheel Time (20°/row 3D Drum)",
-        "Cylindrical foreshortening sits in Underlay so central crystal lens bends & magnifies the active row",
-    );
+    if lay.is_card_visible(p3.c_cards) {
+        draw_section_card_bg(
+            frame,
+            p3.c_cards,
+            "#7 GlassCard — Weather · Activity Ring · Batteries over Scrolling Pill Marquee",
+            "Hover cards to accelerate counter-scrolling edge-faded pill rows beneath convex glass rims",
+        );
+    }
 
-    // --- Left Bottom: #19 GlassToaster & GlassToast (Collapsed Pile + Expanded Notification Center) ---
-    let c_toast = RectF::new(36.0, 660.0, 668.0, 214.0);
-    draw_section_card_bg(
-        frame,
-        c_toast,
-        "#19 GlassToaster — Collapsed Pile & Expanded Notification Center (6 Types + Avatar)",
-        "Left: stacked pile with 10px peek & depth scale; Right: expanded header (Show less / Clear) + Error & Loading",
-    );
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        RectF::new(c_toast.x + 20.0, c_toast.y + 98.0, 628.0, 26.0),
-        13.0,
-        Point::from_xy(c_toast.x + 20.0, c_toast.y + 98.0),
-        Point::from_xy(c_toast.x + 648.0, c_toast.y + 98.0),
-        vec![
+    if lay.is_card_visible(p3.c_reel) {
+        draw_section_card_bg(
+            frame,
+            p3.c_reel,
+            "#20 GlassDateReel — 5-Wheel DateTime & 3-Wheel Time (20°/row 3D Drum)",
+            "Click upper/lower rows, drag vertically to flick with inertia, or scroll mouse wheel over any column",
+        );
+    }
+
+    if lay.is_card_visible(p3.c_toast) {
+        draw_section_card_bg(
+            frame,
+            p3.c_toast,
+            "#19 GlassToaster — Collapsed Pile & Expanded Notification Center (6 Types + Avatar)",
+            "Click pile to cycle · Click Show less / Clear / Retry to interact",
+        );
+        let toast_stops = vec![
             GradientStop::new(0.0, Color::from_rgba8(16, 185, 129, 175)),
             GradientStop::new(0.5, Color::from_rgba8(59, 130, 246, 175)),
             GradientStop::new(1.0, Color::from_rgba8(249, 115, 22, 175)),
-        ],
-    );
+        ];
+        if !p3.toast_stacked {
+            let strip = RectF::new(p3.c_toast.x + 20.0, p3.c_toast.y + 98.0, p3.c_toast.w - 40.0, 26.0);
+            KitPainter::fill_gradient_rounded_rect(
+                frame.underlay,
+                strip,
+                13.0,
+                Point::from_xy(strip.x, strip.y),
+                Point::from_xy(strip.x + strip.w, strip.y),
+                toast_stops,
+            );
+        } else {
+            let s1 = RectF::new(p3.c_toast.x + 20.0, p3.toaster_pile.y + 18.0, p3.c_toast.w - 40.0, 24.0);
+            let s2 = RectF::new(p3.c_toast.x + 20.0, p3.toaster_expanded.y + 30.0, p3.c_toast.w - 40.0, 24.0);
+            KitPainter::fill_gradient_rounded_rect(
+                frame.underlay,
+                s1,
+                12.0,
+                Point::from_xy(s1.x, s1.y),
+                Point::from_xy(s1.x + s1.w, s1.y),
+                toast_stops.clone(),
+            );
+            KitPainter::fill_gradient_rounded_rect(
+                frame.underlay,
+                s2,
+                12.0,
+                Point::from_xy(s2.x, s2.y),
+                Point::from_xy(s2.x + s2.w, s2.y),
+                toast_stops,
+            );
+        }
 
-    // Collapsed pile (3 stacked toasts)
-    let mut pile = GlassToaster::new(
-        RectF::new(c_toast.x + 20.0, c_toast.y + 78.0, 298.0, 52.0),
-        "Notifications",
-        false,
-    );
-    pile.gather_enabled = false;
-    pile.push(
-        GlassToast::new(RectF::new(0.0, 0.0, 298.0, 52.0), "Low frame budget", "", true)
-            .with_kind(ToastKind::Warning),
-    );
-    pile.push(
-        GlassToast::new(RectF::new(0.0, 0.0, 298.0, 52.0), "Mip pyramid rebuilt", "", true)
-            .with_kind(ToastKind::Info),
-    );
-    pile.push(
-        GlassToast::new(RectF::new(0.0, 0.0, 298.0, 52.0), "Preset exported", "Undo", true)
-            .with_kind(ToastKind::Success)
-            .with_description("21 glass optics saved")
-            .with_avatar("LG", frame.palette.accent_blue),
-    );
-    pile.render(frame);
-    frame.painter.draw_text_left(
-        frame.overlay,
-        "Collapsed pile (3 stacked, 10px peek)",
-        c_toast.x + 24.0,
-        c_toast.y + 186.0,
-        290.0,
-        10.5,
-        false,
-        frame.palette.ink_muted,
-    );
+        stage.toaster_pile.render(frame);
+        let pile_cap_y = if p3.toast_stacked {
+            p3.toaster_pile.y + 76.0
+        } else {
+            p3.c_toast.y + 186.0
+        };
+        frame.painter.draw_text_left(
+            frame.overlay,
+            "Collapsed pile (click to cycle stack)",
+            p3.toaster_pile.x + 4.0,
+            pile_cap_y,
+            p3.toaster_pile.w,
+            10.5,
+            false,
+            frame.palette.ink_muted,
+        );
+        stage.toaster_expanded.render(frame);
+        if stage.toaster_expanded.toasts.is_empty() {
+            frame.painter.draw_text_left(
+                frame.overlay,
+                "All cleared — click here to restore",
+                p3.toaster_expanded.x + 16.0,
+                p3.toaster_expanded.y + 42.0,
+                (p3.toaster_expanded.w - 24.0).max(120.0),
+                12.0,
+                true,
+                frame.palette.ink_secondary,
+            );
+        }
+    }
 
-    // Expanded notification center (header + 2 toasts: Error + Loading)
-    let mut expanded = GlassToaster::new(
-        RectF::new(c_toast.x + 340.0, c_toast.y + 56.0, 308.0, 44.0),
-        "Notifications",
-        true,
-    );
-    expanded.gather_enabled = false;
-    expanded.push(
-        GlassToast::new(RectF::new(0.0, 0.0, 308.0, 44.0), "Compiling SPIR-V…", "", true)
-            .with_kind(ToastKind::Loading),
-    );
-    expanded.push(
-        GlassToast::new(RectF::new(0.0, 0.0, 308.0, 44.0), "Shader validation failed", "Retry", true)
-            .with_kind(ToastKind::Error),
-    );
-    expanded.render(frame);
+    if lay.is_card_visible(p3.c_dlg) {
+        draw_section_card_bg(
+            frame,
+            p3.c_dlg,
+            "#17 GlassDialog — Center-Scale Spring · Icon · Form · Checkbox · 3-Button Stack",
+            "Click Checkbox or Cancel/Save buttons to dismiss with center-scale spring; click stage to reopen",
+        );
 
-    // --- Right Column: #17 GlassDialog (Form + Icon + Checkbox & 3-Button Vertical Stack Alert) ---
-    let c_dlg = RectF::new(726.0, 76.0, 678.0, 798.0);
-    draw_section_card_bg(
-        frame,
-        c_dlg,
-        "#17 GlassDialog — Center-Scale Spring · Icon · Form · Checkbox · 3-Button Stack",
-        "Pure center scaling keeps refraction locked; Apple HIG 2-button row & 3-button vertical stack with concentric radius",
-    );
+        let stage1 = p3.stage1;
+        KitPainter::fill_gradient_rounded_rect(
+            frame.underlay,
+            stage1,
+            22.0,
+            Point::from_xy(stage1.x, stage1.y),
+            Point::from_xy(stage1.x + stage1.w, stage1.y + stage1.h),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 220)),
+                GradientStop::new(0.5, Color::from_rgba8(129, 140, 248, 215)),
+                GradientStop::new(1.0, Color::from_rgba8(244, 114, 182, 220)),
+            ],
+        );
+        KitPainter::fill_circle(
+            frame.underlay,
+            stage1.x + stage1.w * 0.19,
+            stage1.y + stage1.h * 0.32,
+            74.0,
+            Color::from_rgba8(255, 210, 90, 220),
+        );
+        KitPainter::fill_circle(
+            frame.underlay,
+            stage1.x + stage1.w * 0.83,
+            stage1.y + stage1.h * 0.76,
+            80.0,
+            Color::from_rgba8(16, 185, 129, 210),
+        );
+        stage.dlg1.render(frame);
+        if !stage.dlg1.open && stage.dlg1.open_spring.value < 0.05 {
+            GlassButton::clear(
+                "Reopen Preset Dialog",
+                RectF::new(
+                    stage1.x + (stage1.w - 200.0) * 0.5,
+                    stage1.y + (stage1.h - 42.0) * 0.5,
+                    200.0,
+                    42.0,
+                ),
+                ControlSize::Md,
+                0.16,
+            )
+            .render(frame);
+        }
 
-    let stage1 = RectF::new(c_dlg.x + 22.0, c_dlg.y + 62.0, c_dlg.w - 44.0, 346.0);
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        stage1,
-        22.0,
-        Point::from_xy(stage1.x, stage1.y),
-        Point::from_xy(stage1.x + stage1.w, stage1.y + stage1.h),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 220)),
-            GradientStop::new(0.5, Color::from_rgba8(129, 140, 248, 215)),
-            GradientStop::new(1.0, Color::from_rgba8(244, 114, 182, 220)),
-        ],
-    );
-    KitPainter::fill_circle(
-        frame.underlay,
-        stage1.x + 120.0,
-        stage1.y + 110.0,
-        74.0,
-        Color::from_rgba8(255, 210, 90, 220),
-    );
-    KitPainter::fill_circle(
-        frame.underlay,
-        stage1.x + stage1.w - 108.0,
-        stage1.y + stage1.h - 82.0,
-        80.0,
-        Color::from_rgba8(16, 185, 129, 210),
-    );
-
-    let dlg1 = GlassDialog::new(
-        stage1,
-        RectF::new(stage1.x + 92.0, stage1.y + 24.0, 450.0, 298.0),
-        "Save Glass Preset",
-        "Store current bevel, frost, and dispersion curves as a reusable kit preset.",
-        "Cancel",
-        "Save Preset",
-        true,
-    )
-    .with_icon(IconKind::Sparkles)
-    .with_form_input("Preset name", "Crystal Alabaster")
-    .with_dont_ask_again(true);
-    dlg1.render(frame);
-
-    let stage2 = RectF::new(c_dlg.x + 22.0, c_dlg.y + 430.0, c_dlg.w - 44.0, 346.0);
-    KitPainter::fill_gradient_rounded_rect(
-        frame.underlay,
-        stage2,
-        22.0,
-        Point::from_xy(stage2.x, stage2.y),
-        Point::from_xy(stage2.x + stage2.w, stage2.y + stage2.h),
-        vec![
-            GradientStop::new(0.0, Color::from_rgba8(30, 41, 59, 235)),
-            GradientStop::new(0.55, Color::from_rgba8(91, 33, 182, 225)),
-            GradientStop::new(1.0, Color::from_rgba8(239, 68, 68, 215)),
-        ],
-    );
-    KitPainter::fill_circle(
-        frame.underlay,
-        stage2.x + 136.0,
-        stage2.y + 240.0,
-        74.0,
-        Color::from_rgba8(251, 146, 60, 210),
-    );
-
-    let dlg2 = GlassDialog::new(
-        stage2,
-        RectF::new(stage2.x + 122.0, stage2.y + 26.0, 390.0, 294.0),
-        "Unsaved Optics Changes",
-        "Your modified refraction parameters have not been exported yet.",
-        "Cancel",
-        "Save & Close",
-        true,
-    )
-    .with_icon(IconKind::Warning)
-    .with_three_stacked_actions("Discard Changes");
-    dlg2.render(frame);
+        let stage2 = p3.stage2;
+        KitPainter::fill_gradient_rounded_rect(
+            frame.underlay,
+            stage2,
+            22.0,
+            Point::from_xy(stage2.x, stage2.y),
+            Point::from_xy(stage2.x + stage2.w, stage2.y + stage2.h),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(30, 41, 59, 235)),
+                GradientStop::new(0.55, Color::from_rgba8(91, 33, 182, 225)),
+                GradientStop::new(1.0, Color::from_rgba8(239, 68, 68, 215)),
+            ],
+        );
+        KitPainter::fill_circle(
+            frame.underlay,
+            stage2.x + stage2.w * 0.22,
+            stage2.y + stage2.h * 0.69,
+            74.0,
+            Color::from_rgba8(251, 146, 60, 210),
+        );
+        stage.dlg2.render(frame);
+        if !stage.dlg2.open && stage.dlg2.open_spring.value < 0.05 {
+            GlassButton::clear(
+                "Reopen Alert Dialog",
+                RectF::new(
+                    stage2.x + (stage2.w - 192.0) * 0.5,
+                    stage2.y + (stage2.h - 42.0) * 0.5,
+                    192.0,
+                    42.0,
+                ),
+                ControlSize::Md,
+                0.16,
+            )
+            .render(frame);
+        }
+    }
 }
 
-/// Page 3 动态层：仅重绘滚动跑马灯 + 3 枚 GlassCard + 双 GlassDateReel（跳过全静态 Toasters & 双 Dialog）
-fn render_page_surfaces_dynamic(frame: &mut GlassFrameBuilder, t: f32) -> Vec<RectF> {
+/// Page 3 动态层：仅重绘滚动跑马灯 + 3 枚 GlassCard + 双交互式 GlassDateReel（无人工微抖）
+fn render_page_surfaces_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
+    let t = cfg.anim_t;
+    let lay = &cfg.layout;
+    let p3 = &lay.p3;
+    let stage = &cfg.stage;
     let mut dirty = Vec::with_capacity(2);
-    let c_cards = RectF::new(36.0, 76.0, 668.0, 270.0);
-    let c_reel = RectF::new(36.0, 360.0, 668.0, 286.0);
 
-    GlassCard::paint_marquee_pills_underlay(
-        frame,
-        RectF::new(c_cards.x + 16.0, c_cards.y + 56.0, c_cards.w - 32.0, 198.0),
-        t * 1.4,
-    );
+    if lay.is_card_visible(p3.c_cards) {
+        GlassCard::paint_marquee_pills_underlay(
+            frame,
+            RectF::new(p3.c_cards.x + 16.0, p3.c_cards.y + 56.0, p3.c_cards.w - 32.0, 198.0),
+            t * 1.4 * stage.card_boost,
+        );
 
-    let mut weather = GlassCard::new(
-        CardPreset::Weather,
-        RectF::new(c_cards.x + 18.0, c_cards.y + 62.0, 202.0, 186.0),
-    );
-    weather.scroll_phase = t * 1.5;
-    weather.render(frame);
+        let mut weather = stage.card_weather.clone();
+        weather.scroll_phase = t * 1.5;
+        weather.render(frame);
 
-    let mut activity = GlassCard::new(
-        CardPreset::ActivityRing,
-        RectF::new(c_cards.x + 233.0, c_cards.y + 62.0, 202.0, 186.0),
-    );
-    activity.scroll_phase = t * 1.3;
-    activity.render(frame);
+        let mut activity = stage.card_activity.clone();
+        activity.scroll_phase = t * 1.3;
+        activity.render(frame);
 
-    let mut batteries = GlassCard::new(
-        CardPreset::Batteries,
-        RectF::new(c_cards.x + 448.0, c_cards.y + 62.0, 202.0, 186.0),
-    );
-    batteries.scroll_phase = t * 1.1;
-    batteries.render(frame);
-    dirty.push(RectF::new(c_cards.x + 10.0, c_cards.y + 50.0, c_cards.w - 20.0, 212.0));
+        let mut batteries = stage.card_batteries.clone();
+        batteries.scroll_phase = t * 1.1;
+        batteries.render(frame);
+        dirty.push(RectF::new(
+            p3.c_cards.x + 10.0,
+            p3.c_cards.y + 50.0,
+            p3.c_cards.w - 20.0,
+            212.0,
+        ));
+    }
 
-    let mut dt_reel = GlassDateReel::with_mode(
-        RectF::new(c_reel.x + 20.0, c_reel.y + 60.0, 396.0, 204.0),
-        DateReelMode::DateTime,
-        5,
-        24,
-    );
-    dt_reel.set_column_offset(1, 8.0 + 0.04 * (t * 1.8).sin());
-    dt_reel.render(frame);
-
-    let mut time_reel = GlassDateReel::with_mode(
-        RectF::new(c_reel.x + 434.0, c_reel.y + 60.0, 214.0, 204.0),
-        DateReelMode::Time,
-        15,
-        12,
-    );
-    time_reel.set_column_offset(0, 6.0 + 0.03 * (t * 1.5).cos());
-    time_reel.render(frame);
-    dirty.push(RectF::new(c_reel.x + 14.0, c_reel.y + 54.0, c_reel.w - 28.0, 216.0));
+    if lay.is_card_visible(p3.c_reel) {
+        // 双 3D 圆柱滚轮完全由真实交互状态（点击/拖拽惯性/滚轮）驱动，静息时绝对静止零异常晃动！
+        stage.dt_reel.render(frame);
+        stage.time_reel.render(frame);
+        dirty.push(RectF::new(
+            p3.c_reel.x + 14.0,
+            p3.c_reel.y + 54.0,
+            p3.c_reel.w - 28.0,
+            p3.c_reel.h - 62.0,
+        ));
+    }
 
     dirty
 }
 
 /// Page 4 静态层：Hero 渐变舞台、5 枚光学折射圆、NowPlaying/Schedule 卡片、DateReel、Tabs、按钮与 Toast
 fn render_page_sweep_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
-    let hero = RectF::new(48.0, 96.0, 1344.0, 756.0);
+    let p4 = &cfg.layout.p4;
+    let stage = &cfg.stage;
+    let hero = p4.hero;
     let hero_stops = if frame.palette.is_light() {
         vec![
             GradientStop::new(0.0, Color::from_rgba8(224, 242, 254, 235)),
@@ -1543,33 +1519,24 @@ fn render_page_sweep_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) 
         Point::from_xy(hero.x + hero.w, hero.y + hero.h),
         hero_stops,
     );
-    for (cx, cy, r, col) in [
-        (260.0f32, 280.0f32, 92.0f32, Color::from_rgba8(14, 165, 233, 210)),
-        (720.0, 420.0, 124.0, Color::from_rgba8(255, 107, 53, 205)),
-        (1180.0, 310.0, 96.0, Color::from_rgba8(139, 92, 246, 205)),
-        (460.0, 680.0, 88.0, Color::from_rgba8(16, 185, 129, 205)),
-        (1060.0, 690.0, 92.0, Color::from_rgba8(236, 72, 153, 200)),
-    ] {
+    let circle_colors = [
+        Color::from_rgba8(14, 165, 233, 210),
+        Color::from_rgba8(255, 107, 53, 205),
+        Color::from_rgba8(139, 92, 246, 205),
+        Color::from_rgba8(16, 185, 129, 205),
+        Color::from_rgba8(236, 72, 153, 200),
+    ];
+    for (&(cx, cy, r), col) in p4.circles.iter().zip(circle_colors) {
         KitPainter::fill_circle(frame.underlay, cx, cy, r, col);
     }
 
-    // Showcase remaining CardPresets (NowPlaying & Schedule) + DateReel on the live wave stage
-    let np_card = GlassCard::new(CardPreset::NowPlaying, RectF::new(96.0, 150.0, 360.0, 186.0));
-    np_card.render(frame);
-    let s_card = GlassCard::new(CardPreset::Schedule, RectF::new(984.0, 150.0, 360.0, 186.0));
-    s_card.render(frame);
-    let reel = GlassDateReel::date_picker(RectF::new(516.0, 150.0, 408.0, 186.0));
-    reel.render(frame);
+    stage.p4_now_playing.render(frame);
+    stage.p4_schedule.render(frame);
+    stage.p4_reel.render(frame);
 
-    let tabs = GlassTabs::new(
-        vec![
-            "Top Sweep".into(),
-            "Center Ring".into(),
-            "Page Gather".into(),
-            "Candy".into(),
-        ],
-        RectF::new(96.0, 684.0, 560.0, 48.0),
-        if cfg.gather_mode {
+    let mut tabs = stage.p4_tabs.clone();
+    if !cfg.live_interactive {
+        let sel = if cfg.gather_mode {
             2
         } else {
             match cfg.sweep_origin {
@@ -1577,47 +1544,41 @@ fn render_page_sweep_static(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) 
                 SweepOrigin::Center => 1,
                 _ => 3,
             }
-        },
-    );
+        };
+        tabs.selected = sel;
+        tabs.thumb_pos.snap(sel as f32);
+    }
     tabs.render(frame);
 
-    let trigger_btn = GlassButton::tinted(
-        "Trigger Sweep / Gather (Space)",
-        RectF::new(686.0, 684.0, 294.0, 48.0),
-        ControlSize::Lg,
-        frame.palette.accent_blue,
-    )
-    .with_icon(IconKind::Sparkles);
-    trigger_btn.render(frame);
+    stage.p4_trigger_btn.render(frame);
 
-    let toast = GlassToast::new(
-        RectF::new(1004.0, 684.0, 340.0, 48.0),
-        if cfg.gather_mode {
-            "Pass 5 Page Gather + Ripple"
-        } else {
-            "Pass 5 Wave Sweep Active"
-        },
-        "Replay",
-        true,
-    )
-    .with_kind(ToastKind::Info);
+    let mut toast = stage.p4_toast.clone();
+    toast.message = if cfg.gather_mode {
+        "Pass 5 Page Gather + Ripple".into()
+    } else {
+        "Pass 5 Wave Sweep Active".into()
+    };
     toast.render(frame);
 }
 
 /// Page 4 动态层：发射 Pass 5 GPU 色波/汇聚参数 + 仅更新底部 1 行进度文字
 fn render_page_sweep_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) -> Vec<RectF> {
-    if cfg.gather_mode {
-        let mut gather = GlassGather::new([1174.0, 708.0]);
-        gather.set_manual([1174.0, 708.0], 0.85, cfg.sweep_progress, cfg.sweep_dusk);
+    let lay = &cfg.layout;
+    let p4 = &lay.p4;
+    let stage = &cfg.stage;
+    if stage.p4_live_playing {
+        if cfg.gather_mode {
+            frame.set_sweep(stage.p4_live_gather.to_wave_params());
+        } else {
+            stage.p4_live_sweep.render(frame);
+        }
+    } else if cfg.gather_mode {
+        let (tx, ty) = p4.toast.center();
+        let mut gather = GlassGather::new([tx, ty]);
+        gather.set_manual([tx, ty], 0.85, cfg.sweep_progress, cfg.sweep_dusk);
         frame.set_sweep(gather.to_wave_params());
     } else {
-        let origin_px = match cfg.sweep_origin {
-            SweepOrigin::Top => [720.0, 0.0],
-            SweepOrigin::Bottom => [720.0, 900.0],
-            SweepOrigin::Left => [0.0, 450.0],
-            SweepOrigin::Right => [1440.0, 450.0],
-            SweepOrigin::Center => [720.0, 450.0],
-        };
+        let origin_px = lay.sweep_origin_px(cfg.sweep_origin);
         let mut sweep = GlassSweep::new(cfg.sweep_origin, origin_px, cfg.sweep_palette);
         sweep.dusk = cfg.sweep_dusk;
         sweep.set_static_progress(cfg.sweep_progress);
@@ -1626,28 +1587,30 @@ fn render_page_sweep_dynamic(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig)
 
     let status = if cfg.gather_mode {
         format!(
-            "#21 GlassGather (Pass 5 Mode 5) — Gravitational Page Lean (0.85) + 40px Ring Blur + Outward Ripple ({:.0}%)",
+            "#21 GlassGather (Pass 5 Mode 5) — Gravitational Page Lean + Outward Ripple ({:.0}%)  |  Click anywhere to ripple",
             cfg.sweep_progress * 100.0
         )
     } else {
         format!(
-            "#21 GlassSweep — 4-Color Refractive Distortion Wave  |  Origin: {:?}  |  Palette: {:?}  |  Progress: {:.0}%",
+            "#21 GlassSweep — 4-Color Refractive Wave  |  Origin: {:?}  |  Palette: {:?}  |  Progress: {:.0}%  |  Click stage for Ring Wave",
             cfg.sweep_origin,
             cfg.sweep_palette,
             cfg.sweep_progress * 100.0
         )
     };
+    let status_x = p4.hero.x + 28.0;
+    let status_w = (p4.hero.w - 56.0).max(200.0);
     frame.painter.draw_text_left(
         frame.overlay,
         &status,
-        96.0,
-        782.0,
-        1240.0,
+        status_x,
+        p4.status_y,
+        status_w,
         14.0,
         true,
         frame.palette.ink_primary,
     );
-    vec![RectF::new(90.0, 774.0, 1252.0, 32.0)]
+    vec![RectF::new(status_x - 6.0, p4.status_y - 8.0, status_w + 12.0, 32.0)]
 }
 
 #[cfg(test)]
@@ -1684,10 +1647,9 @@ mod tests {
                 tracker.bump(InvalidationDomain::Style);
                 GlassPalette::light()
             };
-            let mut cfg = GalleryConfig {
-                page,
-                ..Default::default()
-            };
+            let mut cfg = GalleryConfig::default();
+            cfg.set_page(page);
+            cfg.relayout(1440.0, 900.0);
 
             // 连续渲染 3 帧不同动画相位 + 瞬态光标/Tooltip 移动，验证三层分离与脏矩形无残影
             for (step, t) in [0.45f32, 1.15f32, 2.30f32].into_iter().enumerate() {
@@ -1794,16 +1756,160 @@ mod tests {
     }
 
     #[test]
+    fn responsive_retained_cache_matches_full_render_bit_exact_at_1080p_and_narrow_scrolled() {
+        let mut painter = KitPainter::new();
+        let cases = [
+            (1920u32, 1080u32, 0.0f32),
+            (860u32, 900u32, 220.0f32),
+        ];
+
+        for &(w, h, scroll_y) in &cases {
+            let mut u_cached = Pixmap::new(w, h).unwrap();
+            let mut o_cached = Pixmap::new(w, h).unwrap();
+            let mut u_fresh = Pixmap::new(w, h).unwrap();
+            let mut o_fresh = Pixmap::new(w, h).unwrap();
+            let mut panels_cached = Vec::with_capacity(64);
+            let mut panels_fresh = Vec::with_capacity(64);
+            let mut retained = RetainedLayerCache::new(true);
+            let mut tracker = InvalidationTracker::new(w, h, 1.0);
+
+            for page in [
+                GalleryPage::Controls,
+                GalleryPage::Overlays,
+                GalleryPage::Surfaces,
+                GalleryPage::Sweep,
+            ] {
+                tracker.bump(InvalidationDomain::Content);
+                let palette = if matches!(page, GalleryPage::Overlays | GalleryPage::Sweep) {
+                    GlassPalette::dark()
+                } else {
+                    GlassPalette::light()
+                };
+                tracker.bump(InvalidationDomain::Style);
+
+                let mut cfg = GalleryConfig::default();
+                cfg.set_page(page);
+                cfg.relayout(w as f32, h as f32);
+                if scroll_y > 0.0 {
+                    let _ = cfg.scroll_to(scroll_y);
+                }
+
+                for (step, t) in [0.40f32, 1.35f32].into_iter().enumerate() {
+                    cfg.anim_t = t;
+                    cfg.sweep_progress = (0.25 + step as f32 * 0.35) % 1.0;
+                    if step > 0 {
+                        tracker.bump(InvalidationDomain::Dynamic);
+                        tracker.bump(InvalidationDomain::Transient);
+                    }
+                    let tr = TransientOverlayState {
+                        cursor_visible: true,
+                        cursor_pos: (w as f32 * 0.42 + step as f32 * 80.0, h as f32 * 0.55),
+                        tooltip: Some(format!("{w}x{h} s={:.0} step={step}", cfg.scroll_y)),
+                        drag_preview: None,
+                        transition_alpha: if step == 1 { 0.65 } else { 0.0 },
+                    };
+
+                    let mut sweep_c = None;
+                    let res = retained.render_three_layers(
+                        &mut painter,
+                        tracker.static_stamp(),
+                        tracker.dynamic_version(),
+                        tracker.transient_version(),
+                        &mut u_cached,
+                        &mut o_cached,
+                        &mut panels_cached,
+                        &mut sweep_c,
+                        |painter, u, o, p| {
+                            let mut ss = None;
+                            let mut sf = GlassFrameBuilder {
+                                palette,
+                                painter,
+                                underlay: u,
+                                overlay: o,
+                                panels: p,
+                                sweep: &mut ss,
+                                pointer_pos: tr.cursor_pos,
+                            };
+                            render_gallery_page_static(&mut sf, &cfg);
+                        },
+                        |painter, u, o, p, sw| {
+                            let mut df = GlassFrameBuilder {
+                                palette,
+                                painter,
+                                underlay: u,
+                                overlay: o,
+                                panels: p,
+                                sweep: sw,
+                                pointer_pos: tr.cursor_pos,
+                            };
+                            render_gallery_page_dynamic(&mut df, &cfg)
+                        },
+                        |painter, u, o, p| {
+                            let mut ts = None;
+                            let mut tf = GlassFrameBuilder {
+                                palette,
+                                painter,
+                                underlay: u,
+                                overlay: o,
+                                panels: p,
+                                sweep: &mut ts,
+                                pointer_pos: tr.cursor_pos,
+                            };
+                            render_gallery_page_transient(&mut tf, &tr)
+                        },
+                    );
+                    assert_eq!(res.static_hit, step > 0, "{w}x{h} page={page:?} step={step}");
+
+                    u_fresh.data_mut().fill(0);
+                    o_fresh.data_mut().fill(0);
+                    panels_fresh.clear();
+                    let mut sweep_f = None;
+                    {
+                        let mut f = GlassFrameBuilder {
+                            palette,
+                            painter: &mut painter,
+                            underlay: &mut u_fresh,
+                            overlay: &mut o_fresh,
+                            panels: &mut panels_fresh,
+                            sweep: &mut sweep_f,
+                            pointer_pos: tr.cursor_pos,
+                        };
+                        render_gallery_page_all_three(&mut f, &cfg, &tr);
+                    }
+
+                    assert_eq!(
+                        u_cached.data(),
+                        u_fresh.data(),
+                        "Responsive underlay mismatch at {w}x{h} scroll={} page={page:?} step={step}",
+                        cfg.scroll_y
+                    );
+                    assert_eq!(
+                        o_cached.data(),
+                        o_fresh.data(),
+                        "Responsive overlay mismatch at {w}x{h} scroll={} page={page:?} step={step}",
+                        cfg.scroll_y
+                    );
+                    assert_eq!(
+                        panels_cached.len(),
+                        panels_fresh.len(),
+                        "Responsive panel count mismatch at {w}x{h} page={page:?} step={step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sweep_continuous_animation_separates_layers_and_never_retains_stale_frames() {
         let mut painter = KitPainter::new();
         let palette = GlassPalette::dark();
         let mut cfg = GalleryConfig {
-            page: GalleryPage::Sweep,
             sweep_origin: SweepOrigin::Center,
             sweep_palette: SweepPalettePreset::GlacierCyan,
             sweep_progress: 0.08,
             ..Default::default()
         };
+        cfg.set_page(GalleryPage::Sweep);
         let mut retained = RetainedLayerCache::new(true);
         let mut tracker = InvalidationTracker::new(1440, 900, 1.0);
 

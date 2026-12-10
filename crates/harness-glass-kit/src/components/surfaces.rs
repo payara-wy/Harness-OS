@@ -1266,45 +1266,92 @@ impl GlassDateReel {
         }
     }
 
+    /// 令指定列平滑步进 `delta_rows` 行（点击滚轮上下半区或键盘上下键专用）
+    pub fn step_column_by(&mut self, col: usize, delta_rows: isize) {
+        if let (Some(items), Some(&does_loop), Some(tgt), Some(vel)) = (
+            self.columns.get(col),
+            self.loops.get(col),
+            self.targets.get_mut(col),
+            self.velocities.get_mut(col),
+        ) {
+            if items.is_empty() {
+                return;
+            }
+            *vel = 0.0;
+            let len = items.len() as isize;
+            let next = *tgt as isize + delta_rows;
+            *tgt = if does_loop {
+                next.rem_euclid(len) as usize
+            } else {
+                next.clamp(0, len - 1) as usize
+            };
+        }
+    }
+
     pub fn set_column_offset(&mut self, col: usize, offset: f32) {
-        if let (Some(slot), Some(items), Some(&does_loop)) = (
+        if let (Some(slot), Some(items), Some(&does_loop), Some(tgt)) = (
             self.offsets.get_mut(col),
             self.columns.get(col),
             self.loops.get(col),
+            self.targets.get_mut(col),
         ) {
+            if items.is_empty() {
+                return;
+            }
+            let len_f = items.len() as f32;
             let max_i = items.len().saturating_sub(1) as f32;
-            *slot = if does_loop {
-                offset
+            if does_loop {
+                let norm = offset.rem_euclid(len_f);
+                *slot = norm;
+                *tgt = (norm.round() as isize).rem_euclid(items.len() as isize) as usize;
             } else {
-                date_reel_overdrag(offset, 0.0, max_i)
-            };
+                let clamped = date_reel_overdrag(offset, 0.0, max_i);
+                *slot = clamped;
+                *tgt = clamped.round().clamp(0.0, max_i) as usize;
+            }
         }
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
         let mut moving = false;
         for i in 0..self.columns.len() {
-            let max_i = self.columns[i].len().saturating_sub(1) as f32;
+            let len = self.columns[i].len();
+            if len == 0 {
+                continue;
+            }
+            let len_f = len as f32;
+            let max_i = len.saturating_sub(1) as f32;
             if self.velocities[i].abs() > 0.12 {
                 self.offsets[i] += self.velocities[i] * dt;
                 self.velocities[i] *= (-dt * 4.5).exp(); // 指数摩擦减速
-                if !self.loops[i] {
-                    self.offsets[i] = date_reel_overdrag(self.offsets[i], 0.0, max_i);
-                }
-                self.targets[i] = if self.loops[i] {
-                    let len = self.columns[i].len() as isize;
-                    (((self.offsets[i].round() as isize) % len + len) % len) as usize
+                if self.loops[i] {
+                    self.offsets[i] = self.offsets[i].rem_euclid(len_f);
+                    self.targets[i] =
+                        (self.offsets[i].round() as isize).rem_euclid(len as isize) as usize;
                 } else {
-                    self.offsets[i].round().clamp(0.0, max_i) as usize
-                };
+                    self.offsets[i] = date_reel_overdrag(self.offsets[i], 0.0, max_i);
+                    self.targets[i] = self.offsets[i].round().clamp(0.0, max_i) as usize;
+                }
                 moving = true;
             } else {
                 self.velocities[i] = 0.0;
                 let tgt = self.targets[i] as f32;
-                let diff = tgt - self.offsets[i];
+                let mut diff = tgt - self.offsets[i];
+                if self.loops[i] {
+                    if diff > len_f * 0.5 {
+                        diff -= len_f;
+                    } else if diff < -len_f * 0.5 {
+                        diff += len_f;
+                    }
+                }
                 if diff.abs() > 0.005 {
                     self.offsets[i] += diff * (1.0 - (-dt * 12.0).exp()); // 无超调临界落定
+                    if self.loops[i] {
+                        self.offsets[i] = self.offsets[i].rem_euclid(len_f);
+                    }
                     moving = true;
+                } else {
+                    self.offsets[i] = tgt;
                 }
             }
         }
@@ -1346,11 +1393,14 @@ impl GlassDateReel {
         let col_w = (r.w - pad_x * 2.0) / col_count as f32;
         let clip = r.inset(8.0, 10.0);
 
+        let base_font_sz = if col_count >= 5 { 14.5 } else { 16.5 };
+
         for (ci, items) in self.columns.iter().enumerate() {
             if items.is_empty() {
                 continue;
             }
             let cx_col = r.x + pad_x + ci as f32 * col_w;
+            let col_center_x = cx_col + col_w * 0.5;
             let off = self.offsets.get(ci).copied().unwrap_or(0.0);
             let does_loop = self.loops.get(ci).copied().unwrap_or(true);
             let center_idx = off.round() as isize;
@@ -1371,33 +1421,32 @@ impl GlassDateReel {
                     continue;
                 }
                 let py = cy + theta.sin() * drum_radius;
-                let font_sz = lerp(11.5, if col_count >= 5 { 14.5 } else { 17.0 }, cos_t.powf(1.6));
-                let alpha = (cos_t.powf(2.2) * 245.0).round() as u8;
-                let is_center = rel.abs() < 0.45;
-                let ink = if is_center && self.out_of_range_invalid {
-                    rgba_from_rgb(frame.palette.accent_red, 255)
-                } else if is_center {
-                    if light {
-                        Color::from_rgba8(14, 18, 26, 255)
-                    } else {
-                        Color::from_rgba8(248, 252, 255, 255)
-                    }
+                // 固定字号 + 固定字重，通过圆柱纵轴缩放 scale_y 实现 3D 透视，彻底根除横向 Hinting 抖动与粗细跳变！
+                let scale_y = (0.50 + 0.50 * cos_t).clamp(0.45, 1.0);
+                let center_mix = (1.0 - rel.abs() / 0.65).clamp(0.0, 1.0);
+                let alpha = (lerp(cos_t.powf(2.0) * 215.0, 255.0, center_mix)).round() as u8;
+                let ink = if self.out_of_range_invalid && center_mix > 0.35 {
+                    rgba_from_rgb(frame.palette.accent_red, alpha)
                 } else if light {
-                    Color::from_rgba8(82, 92, 108, alpha)
+                    let r_ch = lerp(82.0, 14.0, center_mix).round() as u8;
+                    let g_ch = lerp(92.0, 18.0, center_mix).round() as u8;
+                    let b_ch = lerp(108.0, 26.0, center_mix).round() as u8;
+                    Color::from_rgba8(r_ch, g_ch, b_ch, alpha)
                 } else {
-                    Color::from_rgba8(168, 184, 206, alpha)
+                    let r_ch = lerp(168.0, 248.0, center_mix).round() as u8;
+                    let g_ch = lerp(184.0, 252.0, center_mix).round() as u8;
+                    let b_ch = lerp(206.0, 255.0, center_mix).round() as u8;
+                    Color::from_rgba8(r_ch, g_ch, b_ch, alpha)
                 };
 
-                let tw = frame.painter.measure_text_width(label, font_sz, is_center);
-                let tx = (cx_col + (col_w - tw) * 0.5).round();
-                let ty = (py - font_sz * 0.54).round();
-                frame.painter.draw_text_clipped(
+                frame.painter.draw_text_drum_row(
                     frame.underlay,
                     label,
-                    tx,
-                    ty,
-                    font_sz,
-                    is_center,
+                    col_center_x,
+                    py,
+                    base_font_sz,
+                    true,
+                    scale_y,
                     ink,
                     clip,
                 );
@@ -1413,11 +1462,11 @@ impl GlassDateReel {
             );
             lens.blur_lod = 0.0;
             lens.blur_edge = 0.0;
-            lens.refraction_px = 7.5;
-            lens.bevel_ratio = 0.24;
+            lens.refraction_px = 6.5;
+            lens.bevel_ratio = 0.22;
             lens.magnification = 0.0;
-            lens.dispersion = 0.12;
-            lens.inner_shading = 0.52;
+            lens.dispersion = 0.10;
+            lens.inner_shading = 0.50;
             lens.shadow_bleed_px = 18.0;
             lens.shadow_alpha = 0.11;
             frame.push_glass(band_rect, lens);

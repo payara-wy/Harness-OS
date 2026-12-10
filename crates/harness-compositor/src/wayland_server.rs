@@ -491,6 +491,9 @@ pub struct CommittedFrame {
     pub overlay_damage: Vec<PhysicalRect>,
     /// 可选底层可折射层序列号（0 = 无底层表面）
     pub underlay_seq: u64,
+    /// 可选底层可折射层真实像素尺寸（用于自由缩放与 HiDPI 跨尺寸容错合成）
+    pub underlay_width: u32,
+    pub underlay_height: u32,
     /// 可选底层可折射层 BGRA8 Premultiplied Alpha 像素（位于液态玻璃下方，零拷贝共享引用）
     pub underlay_bgra: Option<Arc<Vec<u8>>>,
     /// 可选底层零拷贝 DMA-BUF 缓冲区
@@ -508,10 +511,14 @@ pub struct CompositorState {
     pub output_width: u32,
     pub output_height: u32,
     pub output_scale: f32,
+    pub output_refresh_mhz: i32,
+    pub outputs: Vec<wl_output::WlOutput>,
     pub start_time: Instant,
     pub commit_seq: u64,
     pub overlay_buffer_seq: u64,
     pub underlay_seq: u64,
+    pub underlay_width: u32,
+    pub underlay_height: u32,
     pub underlay_bgra: Option<Arc<Vec<u8>>>,
     pub underlay_dmabuf: Option<Arc<DmaBufBufferData>>,
     pub underlay_dmabuf_release: Option<Arc<DeferredWlBufferRelease>>,
@@ -535,10 +542,14 @@ impl CompositorState {
             output_width: width,
             output_height: height,
             output_scale: 1.0,
+            output_refresh_mhz: 60_000,
+            outputs: Vec::new(),
             start_time: Instant::now(),
             commit_seq: 0,
             overlay_buffer_seq: 0,
             underlay_seq: 0,
+            underlay_width: 0,
+            underlay_height: 0,
             underlay_bgra: None,
             underlay_dmabuf: None,
             underlay_dmabuf_release: None,
@@ -555,6 +566,59 @@ impl CompositorState {
             pixel_pool: PixelBufferPool::new(4),
             serial_counter: 1,
         }
+    }
+
+    /// 计算当前输出对应的逻辑布局尺寸（供客户端流式重排与鼠标逻辑坐标映射共用）
+    pub fn output_logical_size(&self) -> (u32, u32) {
+        let s = self.output_scale.round().clamp(1.0, 4.0) as u32;
+        ((self.output_width / s).max(1), (self.output_height / s).max(1))
+    }
+
+    /// 当宿主机窗口自由缩放、切换全屏或 DPI 缩放系数变化时，向所有在线 Wayland 客户端广播最新
+    /// `wl_output.mode`（物理像素）+ `wl_output.scale` + `wl_output.done`。
+    pub fn update_output_mode(
+        &mut self,
+        phys_width: u32,
+        phys_height: u32,
+        scale_factor: f64,
+        refresh_mhz: i32,
+    ) -> bool {
+        let new_w = phys_width.max(1);
+        let new_h = phys_height.max(1);
+        let new_scale_int = if scale_factor.is_finite() && scale_factor > 0.25 {
+            scale_factor.round().clamp(1.0, 4.0) as i32
+        } else {
+            1
+        };
+        let new_refresh = if refresh_mhz > 0 { refresh_mhz } else { 60_000 };
+        self.outputs.retain(|o| o.is_alive());
+
+        let unchanged = self.output_width == new_w
+            && self.output_height == new_h
+            && (self.output_scale.round() as i32) == new_scale_int
+            && self.output_refresh_mhz == new_refresh;
+        if unchanged {
+            return false;
+        }
+
+        self.output_width = new_w;
+        self.output_height = new_h;
+        self.output_scale = new_scale_int as f32;
+        self.output_refresh_mhz = new_refresh;
+
+        for out in &self.outputs {
+            out.mode(
+                wl_output::Mode::Current | wl_output::Mode::Preferred,
+                new_w as i32,
+                new_h as i32,
+                new_refresh,
+            );
+            if out.version() >= 2 {
+                out.scale(new_scale_int);
+                out.done();
+            }
+        }
+        true
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -641,6 +705,31 @@ impl CompositorState {
                 continue;
             }
             ptr.button(serial, ts, linux_button, state);
+            if ptr.version() >= 5 {
+                ptr.frame();
+            }
+        }
+    }
+
+    pub fn send_pointer_axis(&mut self, vertical_delta: f64) {
+        if vertical_delta.abs() < 1e-4 {
+            return;
+        }
+        let Some(surface) = self.active_surface.clone() else {
+            return;
+        };
+        if !surface.is_alive() {
+            self.active_surface = None;
+            return;
+        }
+        self.pointers.retain(|(p, _)| p.is_alive());
+        let ts = self.timestamp_ms();
+        let target_client = surface.client();
+        for (ptr, _) in &self.pointers {
+            if ptr.client() != target_client {
+                continue;
+            }
+            ptr.axis(ts, wl_pointer::Axis::VerticalScroll, vertical_delta);
             if ptr.version() >= 5 {
                 ptr.frame();
             }
@@ -913,6 +1002,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         }
                                         let shared = Arc::new(pixels);
                                         state.underlay_seq += 1;
+                                        state.underlay_width = buf_data.width;
+                                        state.underlay_height = buf_data.height;
                                         state.underlay_dmabuf = None;
                                         state.underlay_dmabuf_release = None;
                                         if let Some(old) =
@@ -923,6 +1014,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         state.underlay_damage = buf_damage.clone();
                                         if let Some(existing) = state.latest_frame.as_mut() {
                                             existing.underlay_seq = state.underlay_seq;
+                                            existing.underlay_width = state.underlay_width;
+                                            existing.underlay_height = state.underlay_height;
                                             existing.underlay_dmabuf = None;
                                             existing.underlay_dmabuf_release = None;
                                             if let Some(old) = existing.underlay_bgra.replace(shared)
@@ -957,11 +1050,15 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 let dmabuf = Arc::clone(dmabuf);
                                 let rel = Arc::new(DeferredWlBufferRelease::new(buf));
                                 state.underlay_seq += 1;
+                                state.underlay_width = dmabuf.width;
+                                state.underlay_height = dmabuf.height;
                                 state.underlay_dmabuf = Some(Arc::clone(&dmabuf));
                                 state.underlay_dmabuf_release = Some(Arc::clone(&rel));
                                 state.underlay_damage = buf_damage.clone();
                                 if let Some(existing) = state.latest_frame.as_mut() {
                                     existing.underlay_seq = state.underlay_seq;
+                                    existing.underlay_width = state.underlay_width;
+                                    existing.underlay_height = state.underlay_height;
                                     existing.underlay_dmabuf = Some(dmabuf);
                                     existing.underlay_dmabuf_release = Some(rel);
                                     existing.underlay_damage = buf_damage;
@@ -974,16 +1071,17 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                 }
 
                 // 零帧差原子提交：将 z_glass_shell_v1 的 pending 面板、全屏色波与 wl_buffer 像素在同一 commit 切换
+                // 保持在表面自身逻辑缓冲坐标系（1.0），由 Vulkan 侧以 uScreenSize = frame.(width, height) 精确映射至原生物理视口
                 data.glass.commit();
 
                 let mut glass_instances = Vec::new();
                 let _gen = data.glass.collect_instances(
                     0.0,
                     0.0,
-                    state.output_scale,
+                    1.0,
                     &mut glass_instances,
                 );
-                let sweep = data.glass.committed_sweep(0.0, 0.0, state.output_scale);
+                let sweep = data.glass.committed_sweep(0.0, 0.0, 1.0);
                 let damage_rects = glass_instances
                     .iter()
                     .map(expanded_glass_damage)
@@ -1025,6 +1123,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                             overlay_dmabuf_release: None,
                                             overlay_damage: buf_damage,
                                             underlay_seq: state.underlay_seq,
+                                            underlay_width: state.underlay_width,
+                                            underlay_height: state.underlay_height,
                                             underlay_bgra: state.underlay_bgra.clone(),
                                             underlay_dmabuf: state.underlay_dmabuf.clone(),
                                             underlay_dmabuf_release: state
@@ -1076,6 +1176,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                 overlay_dmabuf_release: Some(rel),
                                 overlay_damage: buf_damage,
                                 underlay_seq: state.underlay_seq,
+                                underlay_width: state.underlay_width,
+                                underlay_height: state.underlay_height,
                                 underlay_bgra: state.underlay_bgra.clone(),
                                 underlay_dmabuf: state.underlay_dmabuf.clone(),
                                 underlay_dmabuf_release: state.underlay_dmabuf_release.clone(),
@@ -1099,6 +1201,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                     existing.commit_seq = state.commit_seq;
                     existing.overlay_damage = buf_damage;
                     existing.underlay_seq = state.underlay_seq;
+                    existing.underlay_width = state.underlay_width;
+                    existing.underlay_height = state.underlay_height;
                     existing.underlay_bgra = state.underlay_bgra.clone();
                     existing.underlay_dmabuf = state.underlay_dmabuf.clone();
                     existing.underlay_dmabuf_release = state.underlay_dmabuf_release.clone();
@@ -1107,6 +1211,12 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                     existing.sweep = sweep;
                     existing.damage_rects = damage_rects;
                 }
+            }
+            wl_surface::Request::SetBufferScale { scale } if scale <= 0 => {
+                resource.post_error(
+                    wl_surface::Error::InvalidScale,
+                    "wl_surface.set_buffer_scale must be positive",
+                );
             }
             _ => {}
         }
@@ -1427,6 +1537,8 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for CompositorState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let out = data_init.init(resource, ());
+        state.outputs.retain(|o| o.is_alive());
+        state.outputs.push(out.clone());
         out.geometry(
             0,
             0,
@@ -1441,7 +1553,7 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for CompositorState {
             wl_output::Mode::Current | wl_output::Mode::Preferred,
             state.output_width as i32,
             state.output_height as i32,
-            60_000,
+            state.output_refresh_mhz,
         );
         if out.version() >= 2 {
             out.scale(state.output_scale.round().max(1.0) as i32);
@@ -2023,6 +2135,124 @@ mod tests {
             & 0o777;
         assert_eq!(dir_mode, 0o700, "runtime_dir must be owner-only 0700");
         assert_eq!(sock_mode, 0o600, "wayland socket must be owner-only 0600");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wl_output_broadcasts_live_mode_scale_and_done_to_connected_clients() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{wl_output as c_output, wl_registry as c_registry};
+        use wayland_client::{Connection, Dispatch as CDispatch, QueueHandle};
+
+        #[derive(Default)]
+        struct ProbeClient {
+            output: Option<c_output::WlOutput>,
+            modes: Vec<(i32, i32, i32)>,
+            scales: Vec<i32>,
+            done_count: usize,
+        }
+        impl CDispatch<c_registry::WlRegistry, ()> for ProbeClient {
+            fn event(
+                state: &mut Self,
+                reg: &c_registry::WlRegistry,
+                ev: c_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let c_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    if interface == "wl_output" && state.output.is_none() {
+                        state.output = Some(reg.bind(name, version.min(2), qh, ()));
+                    }
+                }
+            }
+        }
+        impl CDispatch<c_output::WlOutput, ()> for ProbeClient {
+            fn event(
+                state: &mut Self,
+                _: &c_output::WlOutput,
+                ev: c_output::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    c_output::Event::Mode {
+                        width,
+                        height,
+                        refresh,
+                        ..
+                    } => state.modes.push((width, height, refresh)),
+                    c_output::Event::Scale { factor } => state.scales.push(factor),
+                    c_output::Event::Done => state.done_count += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lg-wl-out-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut server = WaylandCompositorServer::start(&dir, "wayland-out-0", 1280, 720)
+            .expect("start wayland server");
+        let stream = UnixStream::connect(&server.socket_path).expect("connect client");
+        let conn = Connection::from_socket(stream).expect("wayland client conn");
+        let mut eq = conn.new_event_queue::<ProbeClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = ProbeClient::default();
+
+        // 1. 完成初始绑定并接收初始 wl_output 1280x720@60Hz, scale=1
+        conn.flush().unwrap();
+        for _ in 0..10 {
+            server.poll_once().unwrap();
+            let _ = eq.dispatch_pending(&mut client);
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            conn.flush().unwrap();
+            if client.done_count >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(client.modes.last().copied(), Some((1280, 720, 60_000)));
+        assert_eq!(client.scales.last().copied(), Some(1));
+        assert_eq!(client.done_count, 1);
+
+        // 2. 宿主机动态缩放至 2560x1440 @ 120Hz (2x HiDPI) -> 验证实时广播
+        assert!(server.state.update_output_mode(2560, 1440, 2.0, 120_000));
+        assert_eq!(server.state.output_logical_size(), (1280, 720));
+        server.display.flush_clients().unwrap();
+
+        for _ in 0..10 {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = eq.dispatch_pending(&mut client);
+            if client.done_count >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(client.modes.last().copied(), Some((2560, 1440, 120_000)));
+        assert_eq!(client.scales.last().copied(), Some(2));
+        assert_eq!(client.done_count, 2);
+
+        drop(conn);
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -180,27 +180,41 @@ impl GlassTabs {
         let travel_lift = (self.thumb_pos.velocity.abs() * 0.28).clamp(0.0, 1.0);
         let press = self.press_spring.value.max(travel_lift).clamp(0.0, 1.0);
 
-        let (seg_span, thumb_rect, stretch) = match self.orientation {
+        let blend_col = |a: Color, b: Color, t: f32| -> Color {
+            let k = t.clamp(0.0, 1.0);
+            Color::from_rgba(
+                a.red() + (b.red() - a.red()) * k,
+                a.green() + (b.green() - a.green()) * k,
+                a.blue() + (b.blue() - a.blue()) * k,
+                a.alpha() + (b.alpha() - a.alpha()) * k,
+            )
+            .unwrap_or(b)
+        };
+
+        let (selected_seg, thumb_rect, stretch) = match self.orientation {
             Orientation::Horizontal => {
                 let inner_w = (self.rect.w - pad * 2.0).max(16.0);
                 let seg_w = inner_w / n as f32;
+                let mut sel_seg = RectF::new(self.rect.x + pad, self.rect.y, seg_w, self.rect.h);
                 for (i, opt) in self.options.iter().enumerate() {
-                    if press < 0.05 && i == self.selected {
-                        continue;
-                    }
                     let seg = RectF::new(
                         self.rect.x + pad + i as f32 * seg_w,
                         self.rect.y,
                         seg_w,
                         self.rect.h,
                     );
+                    if i == self.selected {
+                        sel_seg = seg;
+                    }
+                    if press < 0.05 && i == self.selected {
+                        continue;
+                    }
+                    // 所有标签统一使用恒定字号与恒定字重（Semibold），绝不在 CPU 侧切换字号/字重导致文字跳大跳小；
+                    // 仅平滑过渡墨色浓度，视觉放大 100% 由 Vulkan 液态玻璃凸透镜光学折射完成！
                     let dist = (self.thumb_pos.value - i as f32).abs();
-                    let col = if dist < 0.45 {
-                        frame.palette.ink_primary
-                    } else {
-                        frame.palette.ink_secondary
-                    };
-                    Self::paint_option(frame, false, opt, seg, fs, dist < 0.5, col);
+                    let focus = (1.0 - dist / 0.85).clamp(0.0, 1.0);
+                    let col = blend_col(frame.palette.ink_secondary, frame.palette.ink_primary, focus);
+                    Self::paint_option(frame, false, opt, seg, fs, true, col);
                 }
                 let base_h = self.rect.h - pad * 2.0;
                 let tw = seg_w * (1.0 + 0.09 * press);
@@ -208,7 +222,7 @@ impl GlassTabs {
                 let cx = self.rect.x + pad + (self.thumb_pos.value + 0.5) * seg_w;
                 let cy = self.rect.y + self.rect.h * 0.5;
                 (
-                    seg_w,
+                    sel_seg,
                     RectF::new(cx - tw * 0.5, cy - th * 0.5, tw, th),
                     velocity_stretch(self.thumb_pos.velocity * seg_w, 0.0),
                 )
@@ -216,23 +230,24 @@ impl GlassTabs {
             Orientation::Vertical => {
                 let inner_h = (self.rect.h - pad * 2.0).max(16.0);
                 let seg_h = inner_h / n as f32;
+                let mut sel_seg = RectF::new(self.rect.x, self.rect.y + pad, self.rect.w, seg_h);
                 for (i, opt) in self.options.iter().enumerate() {
-                    if press < 0.05 && i == self.selected {
-                        continue;
-                    }
                     let seg = RectF::new(
                         self.rect.x,
                         self.rect.y + pad + i as f32 * seg_h,
                         self.rect.w,
                         seg_h,
                     );
+                    if i == self.selected {
+                        sel_seg = seg;
+                    }
+                    if press < 0.05 && i == self.selected {
+                        continue;
+                    }
                     let dist = (self.thumb_pos.value - i as f32).abs();
-                    let col = if dist < 0.45 {
-                        frame.palette.ink_primary
-                    } else {
-                        frame.palette.ink_secondary
-                    };
-                    Self::paint_option(frame, false, opt, seg, fs, dist < 0.5, col);
+                    let focus = (1.0 - dist / 0.85).clamp(0.0, 1.0);
+                    let col = blend_col(frame.palette.ink_secondary, frame.palette.ink_primary, focus);
+                    Self::paint_option(frame, false, opt, seg, fs, true, col);
                 }
                 let base_w = self.rect.w - pad * 2.0;
                 let tw = base_w * (1.0 + 0.08 * press);
@@ -240,19 +255,18 @@ impl GlassTabs {
                 let cx = self.rect.x + self.rect.w * 0.5;
                 let cy = self.rect.y + pad + (self.thumb_pos.value + 0.5) * seg_h;
                 (
-                    seg_h,
+                    sel_seg,
                     RectF::new(cx - tw * 0.5, cy - th * 0.5, tw, th),
                     velocity_stretch(0.0, self.thumb_pos.velocity * seg_h),
                 )
             }
         };
-        let _ = seg_span;
 
         let mut style = pressed_lens_style(
             thumb_rect.h.min(thumb_rect.w),
             press,
             0.96,
-            0.08,
+            0.20,
             frame.palette.is_light(),
             stretch,
         );
@@ -271,6 +285,7 @@ impl GlassTabs {
         style.bevel_ratio = 0.26;
         frame.push_glass(thumb_rect, style);
 
+        // 仅在静息磨砂胶囊态（frost_alpha > 0.05）于原分段位绘制完全同字号/同字重的清晰前景字，平滑衔接至透镜放大态
         let frost_alpha = (1.0 - press * 1.65).clamp(0.0, 1.0);
         if frost_alpha > 0.05 && self.selected < n {
             let fg = Color::from_rgba8(18, 22, 28, (frost_alpha * 244.0).round() as u8);
@@ -278,7 +293,7 @@ impl GlassTabs {
                 frame,
                 true,
                 &self.options[self.selected],
-                thumb_rect,
+                selected_seg,
                 fs,
                 true,
                 fg,
@@ -382,8 +397,9 @@ impl GlassBadge {
             .measure_text_width(&self.text, font_sz, true)
             .max(18.0);
         let gap = 14.0;
-        let unit_w = word_w + gap;
-        let shift = self.marquee_offset % unit_w;
+        // 整像素周期保证所有相邻副本与方点分隔符保持完全同步的亚像素相位，彻底根除字距伸缩“果冻式抖动”！
+        let unit_w = (word_w + gap).ceil();
+        let shift = self.marquee_offset.rem_euclid(unit_w);
         let text_y = (self.rect.y + (self.rect.h - font_sz * 1.18) * 0.5).round();
         let dot_cy = self.rect.y + self.rect.h * 0.5;
         let clip = self.rect.inset(2.0, 1.0);
@@ -404,22 +420,22 @@ impl GlassBadge {
 
         let mut draw_x = self.rect.x - shift;
         while draw_x < self.rect.x + self.rect.w + unit_w {
-            frame.painter.draw_text_clipped(
+            frame.painter.draw_text_clipped_subpixel(
                 frame.underlay,
                 &self.text,
-                draw_x.round(),
+                draw_x,
                 text_y,
                 font_sz,
                 true,
                 ink,
                 clip,
             );
-            // 上游 `dotColor` 小方点分隔符
-            let dot_x = (draw_x + word_w + gap * 0.5 - 1.8).round();
+            // 上游 `dotColor` 小方点分隔符（保持亚像素精确同步平移，不独立 round() 防止与文字相对抖动）
+            let dot_x = draw_x + word_w + (unit_w - word_w) * 0.5 - 1.8;
             if dot_x >= clip.x && dot_x + 3.6 <= clip.x + clip.w {
                 KitPainter::fill_rounded_rect(
                     frame.underlay,
-                    RectF::new(dot_x, (dot_cy - 1.8).round(), 3.6, 3.6),
+                    RectF::new(dot_x, dot_cy - 1.8, 3.6, 3.6),
                     0.9,
                     dot_col,
                 );
@@ -427,7 +443,7 @@ impl GlassBadge {
             draw_x += unit_w;
         }
 
-        // 2. 通透高曲率水晶胶囊外壳（0 模糊 + 紧致弧缘，中段文字 1:1 锐利，左右弧端真实物理弯曲跑马灯字母）
+        // 2. 通透高曲率水晶胶囊外壳（0 模糊 + 紧致弧缘，中段文字 1:1 锐利零畸变，左右弧端柔和弯曲进出字母）
         let mut style = GlassStyle::crystal_clear_button(
             self.rect.h,
             tint_rgb,
@@ -436,11 +452,11 @@ impl GlassBadge {
         );
         style.blur_lod = 0.0;
         style.blur_edge = 0.0;
-        style.refraction_px = 5.5;
+        style.refraction_px = 4.2;
         style.magnification = 0.0;
-        style.bevel_ratio = 0.24;
+        style.bevel_ratio = 0.22;
         style.inner_shading = 0.55;
-        style.dispersion = 0.10;
+        style.dispersion = 0.09;
         style.shadow_bleed_px = 16.0;
         style.shadow_alpha = 0.12;
         frame.push_glass(self.rect, style);
