@@ -112,7 +112,72 @@ impl BackdropMipPyramid {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
 
+        struct InitCleanup<'a> {
+            device: &'a ash::Device,
+            image: Option<vk::Image>,
+            memory: Option<vk::DeviceMemory>,
+            full_view: Option<vk::ImageView>,
+            mip_views: Vec<vk::ImageView>,
+            sampler: Option<vk::Sampler>,
+            descriptor_set_layout: Option<vk::DescriptorSetLayout>,
+            descriptor_pool: Option<vk::DescriptorPool>,
+            pipeline_layout: Option<vk::PipelineLayout>,
+            shader_module: Option<vk::ShaderModule>,
+            pipeline: Option<vk::Pipeline>,
+        }
+        impl Drop for InitCleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(p) = self.pipeline {
+                        self.device.destroy_pipeline(p, None);
+                    }
+                    if let Some(pl) = self.pipeline_layout {
+                        self.device.destroy_pipeline_layout(pl, None);
+                    }
+                    if let Some(sm) = self.shader_module {
+                        self.device.destroy_shader_module(sm, None);
+                    }
+                    if let Some(dp) = self.descriptor_pool {
+                        self.device.destroy_descriptor_pool(dp, None);
+                    }
+                    if let Some(dsl) = self.descriptor_set_layout {
+                        self.device.destroy_descriptor_set_layout(dsl, None);
+                    }
+                    if let Some(s) = self.sampler {
+                        self.device.destroy_sampler(s, None);
+                    }
+                    for v in self.mip_views.drain(..) {
+                        self.device.destroy_image_view(v, None);
+                    }
+                    if let Some(fv) = self.full_view {
+                        self.device.destroy_image_view(fv, None);
+                    }
+                    if let Some(img) = self.image {
+                        self.device.destroy_image(img, None);
+                    }
+                    if let Some(mem) = self.memory {
+                        self.device.free_memory(mem, None);
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = InitCleanup {
+            device: &device,
+            image: None,
+            memory: None,
+            full_view: None,
+            mip_views: Vec::with_capacity(mip_levels as usize),
+            sampler: None,
+            descriptor_set_layout: None,
+            descriptor_pool: None,
+            pipeline_layout: None,
+            shader_module: None,
+            pipeline: None,
+        };
+
         let image = device.create_image(&image_info, None)?;
+        cleanup.image = Some(image);
         let mem_reqs = device.get_image_memory_requirements(image);
         let mem_props = instance.get_physical_device_memory_properties(physical_device);
         let mem_type = find_memory_type(
@@ -126,12 +191,15 @@ impl BackdropMipPyramid {
             .allocation_size(mem_reqs.size)
             .memory_type_index(mem_type);
         let memory = device.allocate_memory(&alloc_info, None)?;
+        cleanup.memory = Some(memory);
         device.bind_image_memory(image, memory, 0)?;
 
         let full_view = create_image_view(&device, image, format, 0, mip_levels)?;
-        let mut mip_views = Vec::with_capacity(mip_levels as usize);
+        cleanup.full_view = Some(full_view);
         for level in 0..mip_levels {
-            mip_views.push(create_image_view(&device, image, format, level, 1)?);
+            cleanup
+                .mip_views
+                .push(create_image_view(&device, image, format, level, 1)?);
         }
 
         let sampler_info = vk::SamplerCreateInfo::default()
@@ -144,6 +212,7 @@ impl BackdropMipPyramid {
             .min_lod(0.0)
             .max_lod((mip_levels - 1) as f32);
         let sampler = device.create_sampler(&sampler_info, None)?;
+        cleanup.sampler = Some(sampler);
 
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -159,6 +228,7 @@ impl BackdropMipPyramid {
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let descriptor_set_layout = device.create_descriptor_set_layout(&dsl_info, None)?;
+        cleanup.descriptor_set_layout = Some(descriptor_set_layout);
 
         let step_count = (mip_levels - 1) as usize;
         let pool_sizes = [
@@ -175,6 +245,7 @@ impl BackdropMipPyramid {
             .pool_sizes(&pool_sizes)
             .max_sets(step_count as u32);
         let descriptor_pool = device.create_descriptor_pool(&pool_info, None)?;
+        cleanup.descriptor_pool = Some(descriptor_pool);
 
         let layouts = vec![descriptor_set_layout; step_count];
         let alloc_sets = vk::DescriptorSetAllocateInfo::default()
@@ -185,10 +256,10 @@ impl BackdropMipPyramid {
         for (idx, &set) in step_sets.iter().enumerate() {
             let src_info = [vk::DescriptorImageInfo::default()
                 .sampler(sampler)
-                .image_view(mip_views[idx])
+                .image_view(cleanup.mip_views[idx])
                 .image_layout(vk::ImageLayout::GENERAL)];
             let dst_info = [vk::DescriptorImageInfo::default()
-                .image_view(mip_views[idx + 1])
+                .image_view(cleanup.mip_views[idx + 1])
                 .image_layout(vk::ImageLayout::GENERAL)];
 
             let writes = [
@@ -214,9 +285,11 @@ impl BackdropMipPyramid {
             .set_layouts(std::slice::from_ref(&descriptor_set_layout))
             .push_constant_ranges(&push_range);
         let pipeline_layout = device.create_pipeline_layout(&pl_info, None)?;
+        cleanup.pipeline_layout = Some(pipeline_layout);
 
         let sm_info = vk::ShaderModuleCreateInfo::default().code(compute_spv);
         let shader_module = device.create_shader_module(&sm_info, None)?;
+        cleanup.shader_module = Some(shader_module);
         let entry = c"main";
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
@@ -228,24 +301,28 @@ impl BackdropMipPyramid {
         let pipeline = device
             .create_compute_pipelines(pipeline_cache, &[cp_info], None)
             .map_err(|(_, e)| e)?[0];
+        cleanup.pipeline = Some(pipeline);
 
-        Ok(Self {
-            device,
-            image,
-            memory,
-            full_view,
-            mip_views,
-            sampler,
+        // 所有资源均成功创建，转移所有权并解除 RAII 清理守卫
+        let res = Self {
+            device: device.clone(),
+            image: cleanup.image.take().unwrap(),
+            memory: cleanup.memory.take().unwrap(),
+            full_view: cleanup.full_view.take().unwrap(),
+            mip_views: std::mem::take(&mut cleanup.mip_views),
+            sampler: cleanup.sampler.take().unwrap(),
             extent,
             mip_levels,
             format,
-            descriptor_set_layout,
-            descriptor_pool,
+            descriptor_set_layout: cleanup.descriptor_set_layout.take().unwrap(),
+            descriptor_pool: cleanup.descriptor_pool.take().unwrap(),
             step_sets,
-            pipeline_layout,
-            pipeline,
-            shader_module,
-        })
+            pipeline_layout: cleanup.pipeline_layout.take().unwrap(),
+            pipeline: cleanup.pipeline.take().unwrap(),
+            shader_module: cleanup.shader_module.take().unwrap(),
+        };
+        std::mem::forget(cleanup);
+        Ok(res)
     }
 
     /// 前置条件：调用方已将完整背景图像写入 `mip 0` 且当前布局为 `TRANSFER_DST_OPTIMAL`。
@@ -261,6 +338,8 @@ impl BackdropMipPyramid {
     /// - 当 `dirty_mip0` 为 `Some(rect)` 且 `pyramid_valid == true` 时，保留脏区外的 `mip 1..N` 历史内容，
     ///   并沿每级降采样按 13-Tap 卷积因果锥（`+3` 像素安全光晕）仅派发局部 Compute Workgroup，
     ///   数学上与全屏降采样 100% 无缝等价，同时在单个控件拖动/微交互时减少 85–95% 模糊计算量！
+    /// - 当 `dirty_mip0` 为 `Some(rect)` 且裁剪后为空矩形（`pyramid_valid == true`）时，仅恢复 `mip 0` 布局为只读并直接返回，
+    ///   避免无意义的整屏 Mip 重建。
     /// - 当 `dirty_mip0` 为 `None` 或 `pyramid_valid == false` 时，自动执行全屏降采样。
     ///
     /// # Safety
@@ -273,17 +352,43 @@ impl BackdropMipPyramid {
         pyramid_valid: bool,
     ) {
         let partial_rect = if pyramid_valid {
-            dirty_mip0.and_then(|r| {
-                let x0 = r.offset.x.max(0) as u32;
-                let y0 = r.offset.y.max(0) as u32;
-                let x1 = x0.saturating_add(r.extent.width).min(self.extent.width);
-                let y1 = y0.saturating_add(r.extent.height).min(self.extent.height);
-                if x1 > x0 && y1 > y0 {
-                    Some((x0, y0, x1, y1))
-                } else {
-                    None
+            match dirty_mip0 {
+                None => None,
+                Some(r) => {
+                    let x0 = r.offset.x.max(0) as u32;
+                    let y0 = r.offset.y.max(0) as u32;
+                    let x1 = x0.saturating_add(r.extent.width).min(self.extent.width);
+                    let y1 = y0.saturating_add(r.extent.height).min(self.extent.height);
+                    if x1 > x0 && y1 > y0 {
+                        Some((x0, y0, x1, y1))
+                    } else {
+                        // 裁剪后为空脏区且旧 Mip 有效：只需将 mip 0 恢复为 SHADER_READ_ONLY_OPTIMAL，跳过全部 Compute 派发
+                        let mip0_to_read = vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .image(self.image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            });
+                        self.device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[mip0_to_read],
+                        );
+                        return;
+                    }
                 }
-            })
+            }
         } else {
             None
         };

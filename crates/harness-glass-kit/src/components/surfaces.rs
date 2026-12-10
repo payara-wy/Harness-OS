@@ -1375,12 +1375,12 @@ impl GlassDateReel {
                 let alpha = (cos_t.powf(2.2) * 245.0).round() as u8;
                 let is_center = rel.abs() < 0.45;
                 let ink = if is_center && self.out_of_range_invalid {
-                    rgba_from_rgb(frame.palette.accent_red, alpha)
+                    rgba_from_rgb(frame.palette.accent_red, 255)
                 } else if is_center {
                     if light {
-                        Color::from_rgba8(14, 18, 26, alpha)
+                        Color::from_rgba8(14, 18, 26, 255)
                     } else {
-                        Color::from_rgba8(248, 252, 255, alpha)
+                        Color::from_rgba8(248, 252, 255, 255)
                     }
                 } else if light {
                     Color::from_rgba8(82, 92, 108, alpha)
@@ -1389,8 +1389,8 @@ impl GlassDateReel {
                 };
 
                 let tw = frame.painter.measure_text_width(label, font_sz, is_center);
-                let tx = cx_col + (col_w - tw) * 0.5;
-                let ty = py - font_sz * 0.54;
+                let tx = (cx_col + (col_w - tw) * 0.5).round();
+                let ty = (py - font_sz * 0.54).round();
                 frame.painter.draw_text_clipped(
                     frame.underlay,
                     label,
@@ -1408,17 +1408,18 @@ impl GlassDateReel {
             let mut lens = GlassStyle::crystal_clear_button(
                 lens_h,
                 frame.palette.clear_glass_tint(),
-                0.05,
+                0.02,
                 0.0,
             );
             lens.blur_lod = 0.0;
-            lens.blur_edge = 0.40;
-            lens.refraction_px = 11.0;
-            lens.bevel_ratio = 0.34;
-            lens.magnification = 0.10;
-            lens.dispersion = 0.14;
+            lens.blur_edge = 0.0;
+            lens.refraction_px = 7.5;
+            lens.bevel_ratio = 0.24;
+            lens.magnification = 0.0;
+            lens.dispersion = 0.12;
+            lens.inner_shading = 0.52;
             lens.shadow_bleed_px = 18.0;
-            lens.shadow_alpha = 0.12;
+            lens.shadow_alpha = 0.11;
             frame.push_glass(band_rect, lens);
         }
     }

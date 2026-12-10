@@ -29,16 +29,26 @@ struct DoubleBufferedGlass {
     generation: u64,
 }
 
+/// 单个 Wayland Surface 允许挂起的最大玻璃面板数上限（防客户端恶意 OOM DoS）
+pub const MAX_PENDING_GLASS_PANELS: usize = 512;
+
 impl GlassSurfaceState {
+    #[inline]
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, DoubleBufferedGlass> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn clear_pending(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.pending.clear();
         guard.pending_sweep = SweepWaveParams::default();
     }
 
     pub fn push_pending(&self, panel: PendingGlassPanel) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.pending.push(panel);
+        let mut guard = self.lock_inner();
+        if guard.pending.len() < MAX_PENDING_GLASS_PANELS {
+            guard.pending.push(panel);
+        }
     }
 
     pub fn set_last_pending_optics(
@@ -49,7 +59,7 @@ impl GlassSurfaceState {
         press_amount: f32,
         press_light: [f32; 4],
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(last) = guard.pending.last_mut() {
             last.style.material = material;
             last.style.dispersion = dispersion;
@@ -60,7 +70,7 @@ impl GlassSurfaceState {
     }
 
     pub fn set_last_pending_corners(&self, radii: [f32; 4]) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(last) = guard.pending.last_mut() {
             last.style.corner_radii = radii;
             last.style.corner_radius = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
@@ -79,7 +89,7 @@ impl GlassSurfaceState {
         outline_rgba: [f32; 4],
         outline_width_px: f32,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(last) = guard.pending.last_mut() {
             last.style.blur_edge = blur_edge;
             last.style.magnification = magnification;
@@ -93,14 +103,14 @@ impl GlassSurfaceState {
     }
 
     pub fn set_last_pending_blob(&self, blob: GlassMorphBlob) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(last) = guard.pending.last_mut() {
             last.style.blob = blob;
         }
     }
 
     pub fn add_last_pending_droplet(&self, droplet: GlassDroplet) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(last) = guard.pending.last_mut() {
             for slot in &mut last.style.droplets {
                 if slot.radius <= 0.0 {
@@ -112,7 +122,7 @@ impl GlassSurfaceState {
     }
 
     pub fn set_last_pending_motion(&self, stretch_x: f32, stretch_y: f32, glow_amount: f32) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(last) = guard.pending.last_mut() {
             last.style.stretch = [stretch_x.max(0.25), stretch_y.max(0.25)];
             last.style.glow_amount = glow_amount.max(0.0);
@@ -120,20 +130,20 @@ impl GlassSurfaceState {
     }
 
     pub fn set_pending_sweep(&self, sweep: SweepWaveParams) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.pending_sweep = sweep;
     }
 
     /// 在 `wl_surface.commit()` 回调中调用，将全部 pending 面板与色波参数原子切换为 committed
     pub fn commit(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.committed = guard.pending.clone();
         guard.committed_sweep = guard.pending_sweep;
         guard.generation = guard.generation.wrapping_add(1);
     }
 
     pub fn committed_sweep(&self, surface_origin_x: f32, surface_origin_y: f32, scale: f32) -> SweepWaveParams {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let mut s = guard.committed_sweep;
         s.origin_px[0] = (surface_origin_x + s.origin_px[0]) * scale;
         s.origin_px[1] = (surface_origin_y + s.origin_px[1]) * scale;
@@ -148,7 +158,7 @@ impl GlassSurfaceState {
         scale: f32,
         out: &mut Vec<GlassInstance>,
     ) -> u64 {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         for panel in &guard.committed {
             let rect = [
                 (surface_origin_x + panel.x) * scale,

@@ -252,7 +252,7 @@ impl GlassTabs {
             thumb_rect.h.min(thumb_rect.w),
             press,
             0.96,
-            0.22,
+            0.08,
             frame.palette.is_light(),
             stretch,
         );
@@ -268,6 +268,7 @@ impl GlassTabs {
         };
         style.corner_radius = thumb_r;
         style.corner_radii = [thumb_r; 4];
+        style.bevel_ratio = 0.26;
         frame.push_glass(thumb_rect, style);
 
         let frost_alpha = (1.0 - press * 1.65).clamp(0.0, 1.0);
@@ -366,7 +367,7 @@ impl GlassBadge {
 
         // 1. 徽章底色与连续循环跑马灯文字 + 方点分隔符全部绘于 Underlay，由 Pass 3 玻璃弧缘真实弯曲字母！
         if let Some(rgb) = self.bg_rgb {
-            let under_alpha = (self.tint * 215.0).round() as u8;
+            let under_alpha = (self.tint * 238.0).clamp(0.0, 245.0).round() as u8;
             KitPainter::fill_rounded_rect(
                 frame.underlay,
                 self.rect,
@@ -383,22 +384,22 @@ impl GlassBadge {
         let gap = 14.0;
         let unit_w = word_w + gap;
         let shift = self.marquee_offset % unit_w;
-        let text_y = self.rect.y + (self.rect.h - font_sz * 1.18) * 0.5;
+        let text_y = (self.rect.y + (self.rect.h - font_sz * 1.18) * 0.5).round();
         let dot_cy = self.rect.y + self.rect.h * 0.5;
         let clip = self.rect.inset(2.0, 1.0);
 
         let ink = if let Some(trgb) = self.text_rgb {
-            rgba_from_rgb(trgb, 248)
+            rgba_from_rgb(trgb, 255)
         } else if is_solid_tint {
-            contrast_ink_for_rgb(tint_rgb, 248)
+            contrast_ink_for_rgb(tint_rgb, 255)
         } else if let Some(rgb) = self.bg_rgb {
-            rgba_from_rgb(rgb, 245)
+            rgba_from_rgb(rgb, 252)
         } else {
             frame.palette.ink_primary
         };
         let dot_col = self
             .dot_rgb
-            .map(|rgb| rgba_from_rgb(rgb, 245))
+            .map(|rgb| rgba_from_rgb(rgb, 252))
             .unwrap_or(ink);
 
         let mut draw_x = self.rect.x - shift;
@@ -406,7 +407,7 @@ impl GlassBadge {
             frame.painter.draw_text_clipped(
                 frame.underlay,
                 &self.text,
-                draw_x,
+                draw_x.round(),
                 text_y,
                 font_sz,
                 true,
@@ -414,11 +415,11 @@ impl GlassBadge {
                 clip,
             );
             // 上游 `dotColor` 小方点分隔符
-            let dot_x = draw_x + word_w + gap * 0.5 - 1.8;
+            let dot_x = (draw_x + word_w + gap * 0.5 - 1.8).round();
             if dot_x >= clip.x && dot_x + 3.6 <= clip.x + clip.w {
                 KitPainter::fill_rounded_rect(
                     frame.underlay,
-                    RectF::new(dot_x, dot_cy - 1.8, 3.6, 3.6),
+                    RectF::new(dot_x, (dot_cy - 1.8).round(), 3.6, 3.6),
                     0.9,
                     dot_col,
                 );
@@ -426,18 +427,20 @@ impl GlassBadge {
             draw_x += unit_w;
         }
 
-        // 2. 通透高曲率水晶胶囊外壳（底色已由 Underlay 折射透出，表层只加清澈折射穹顶与微覆色）
+        // 2. 通透高曲率水晶胶囊外壳（0 模糊 + 紧致弧缘，中段文字 1:1 锐利，左右弧端真实物理弯曲跑马灯字母）
         let mut style = GlassStyle::crystal_clear_button(
             self.rect.h,
             tint_rgb,
-            if is_solid_tint { 0.14 } else { self.tint.min(0.24) },
+            if is_solid_tint { 0.04 } else { self.tint.min(0.14) },
             0.0,
         );
         style.blur_lod = 0.0;
-        style.blur_edge = 0.28;
-        style.refraction_px = 10.0;
-        style.magnification = 0.04;
-        style.bevel_ratio = 0.32;
+        style.blur_edge = 0.0;
+        style.refraction_px = 5.5;
+        style.magnification = 0.0;
+        style.bevel_ratio = 0.24;
+        style.inner_shading = 0.55;
+        style.dispersion = 0.10;
         style.shadow_bleed_px = 16.0;
         style.shadow_alpha = 0.12;
         frame.push_glass(self.rect, style);
@@ -626,13 +629,25 @@ impl GlassSlideToConfirm {
         let track_r = track_rect.h * 0.5;
 
         // 1. 轨道底色 + 可选液态进度填色 + 扫描微光（全部位于 Underlay）
-        KitPainter::fill_rounded_rect(frame.underlay, track_rect, track_r, frame.palette.track_bg);
+        let track_fill = if self.fill {
+            frame.palette.track_bg
+        } else if frame.palette.is_light() {
+            // Bare+Mirror 裸轨：仅保留极薄通透暗纱增强白字可读性，让底层色彩直接贯通整个轨道与滑块边缘
+            Color::from_rgba8(15, 23, 42, 34)
+        } else {
+            Color::from_rgba8(255, 255, 255, 24)
+        };
+        KitPainter::fill_rounded_rect(frame.underlay, track_rect, track_r, track_fill);
         KitPainter::stroke_rounded_rect(
             frame.underlay,
             track_rect,
             track_r,
             1.0,
-            frame.palette.track_border,
+            if self.fill {
+                frame.palette.track_border
+            } else {
+                Color::from_rgba8(255, 255, 255, 118)
+            },
         );
 
         let travel_w = (track_rect.w - pad * 2.0 - base_thumb_w).max(1.0);
@@ -727,30 +742,56 @@ impl GlassSlideToConfirm {
                 );
             }
             SlidePhase::Idle | SlidePhase::Dragging => {
-                let fade = ((1.0 - self.progress * 1.4).clamp(0.0, 1.0) * 215.0).round() as u8;
-                let text_col = if frame.palette.is_light() {
-                    Color::from_rgba8(55, 65, 81, fade)
-                } else {
-                    Color::from_rgba8(226, 232, 240, fade)
-                };
                 let text_rect = RectF::new(
                     track_rect.x + base_thumb_w * 0.5,
                     track_rect.y,
                     track_rect.w - base_thumb_w * 0.5,
                     track_rect.h,
                 );
-                frame.painter.draw_text_centered(
-                    frame.underlay,
-                    &self.prompt,
-                    text_rect,
-                    13.5,
-                    true,
-                    text_col,
-                );
+                if !self.fill {
+                    // Bare+Mirror 模式：提示字在拖动中段保持清晰纯白 + 1px 暗影，让水晶滑块划过文字时真实折射放大！
+                    let vis = 1.0 - smoothstep(0.75, 0.96, self.progress);
+                    let fade = (vis * 250.0).round() as u8;
+                    let shadow_a = (vis * 132.0).round() as u8;
+                    if shadow_a > 4 {
+                        frame.painter.draw_text_centered(
+                            frame.underlay,
+                            &self.prompt,
+                            RectF::new(text_rect.x, text_rect.y + 1.0, text_rect.w, text_rect.h),
+                            13.5,
+                            true,
+                            Color::from_rgba8(15, 23, 42, shadow_a),
+                        );
+                    }
+                    frame.painter.draw_text_centered(
+                        frame.underlay,
+                        &self.prompt,
+                        text_rect,
+                        13.5,
+                        true,
+                        Color::from_rgba8(255, 255, 255, fade),
+                    );
+                } else {
+                    let vis = 1.0 - smoothstep(0.45, 0.94, self.progress);
+                    let fade = (vis * 228.0).round() as u8;
+                    let text_col = if frame.palette.is_light() {
+                        Color::from_rgba8(42, 52, 68, fade)
+                    } else {
+                        Color::from_rgba8(232, 238, 246, fade)
+                    };
+                    frame.painter.draw_text_centered(
+                        frame.underlay,
+                        &self.prompt,
+                        text_rect,
+                        13.5,
+                        true,
+                        text_col,
+                    );
+                }
             }
         }
 
-        // 2. 水晶可拖曳滑块（Idle 时定期轻微 hint 轻推；Dragging 时化作清澈放大镜并可选 mirror 边缘反光）
+        // 2. 水晶可拖曳滑块（Idle 时定期轻微 hint 轻推；Dragging 时化作清澈放大镜并可选 mirror 真实光学边缘映照）
         let press = self.press_spring.value.clamp(0.0, 1.0);
         let hint_nudge = if self.hint && matches!(self.phase, SlidePhase::Idle) && self.progress < 0.01 {
             let w = ((self.hint_phase - 0.80) / 0.20).clamp(0.0, 1.0);
@@ -768,19 +809,18 @@ impl GlassSlideToConfirm {
             thumb_rect.h,
             press,
             if self.confirmed { 0.32 } else { 0.92 },
-            0.22,
+            0.09,
             frame.palette.is_light(),
             [1.0 + 0.08 * press, 1.0 - 0.04 * press],
         );
         if self.mirror && press > 0.25 {
-            style.outline_rgba = [
-                self.mirror_rgb[0],
-                self.mirror_rgb[1],
-                self.mirror_rgb[2],
-                0.65 * press,
-            ];
-            style.outline_width_px = 1.4;
-            style.caustic_strength = 0.22;
+            // 真实镜面边缘光学：不画伪造彩色描边，而是增强玻璃边缘折射、RGB 色散、菲涅尔高光与暖焦散，
+            // 让弧缘真实映照滑块下方的渐变色彩！
+            style.refraction_px = (style.refraction_px * 1.35).min(thumb_rect.h * 0.40);
+            style.rim_intensity = 0.78;
+            style.dispersion = 0.18;
+            style.caustic_strength = 0.16;
+            style.saturation = 1.24;
         }
         frame.push_glass(thumb_rect, style);
 
@@ -1020,11 +1060,16 @@ impl GlassSlider {
                 thumb_rect.h,
                 press,
                 self.rest_frost,
-                self.magnification,
+                self.magnification.min(0.18),
                 frame.palette.is_light(),
                 stretch,
             );
-            style.refraction_px = lerp(5.0, self.refraction * ls, press);
+            // 物理限幅折射 <= 0.38 * thumb_h，并给予柔顺边缘抗锯齿（blur_edge = 0.55），
+            // 避免 8px 轨道在 4px 边缘被 6.5× 压缩成 1px 锯齿细线或越过透镜中轴折叠！
+            let max_refract = (self.refraction * ls).min(thumb_rect.h * 0.38);
+            style.refraction_px = lerp(4.0, max_refract, press);
+            style.bevel_ratio = lerp(0.32, 0.44, press);
+            style.blur_edge = style.blur_edge.max(0.55 * press);
             style.dispersion = self.dispersion;
             style.rim_intensity = self.rim_intensity;
             frame.push_glass(thumb_rect, style);
@@ -1177,11 +1222,13 @@ impl GlassSwitch {
             knob_rect.h,
             press,
             0.96,
-            0.22,
+            0.16,
             frame.palette.is_light(),
             stretch,
         );
-        style.refraction_px = lerp(4.0, self.refraction, press);
+        style.refraction_px = lerp(4.0, self.refraction.min(knob_rect.h * 0.38), press);
+        style.bevel_ratio = lerp(0.32, 0.42, press);
+        style.blur_edge = style.blur_edge.max(0.45 * press);
         frame.push_glass(knob_rect, style);
 
         if !self.label.is_empty() {
@@ -1327,14 +1374,14 @@ impl GlassCheckbox {
         };
         let box_rgb = self.color.unwrap_or(frame.palette.accent_blue);
 
-        // 1. 勾选底色与自绘白色对勾均绘制于 Underlay，让恒常清澈水晶玻璃帽同时物理折射底色与对勾！
+        // 1. 勾选底色与自绘白色对勾均绘制于 Underlay（与玻璃帽外缘紧贴防双环白边），让清澈水晶帽平滑折射底色与对勾！
         if chk > 0.02 {
-            let inner = r.inset(1.5, 1.5);
-            let alpha = ((if self.disabled { 130.0 } else { 242.0 }) * chk).round() as u8;
+            let inner = r.inset(0.25, 0.25);
+            let alpha = ((if self.disabled { 135.0 } else { 248.0 }) * chk).round() as u8;
             KitPainter::fill_rounded_rect(
                 frame.underlay,
                 inner,
-                (radius - 1.0).max(2.0),
+                (radius - 0.2).max(2.0),
                 rgba_from_rgb(box_rgb, alpha),
             );
             let (cx, cy) = r.center();
@@ -1342,9 +1389,9 @@ impl GlassCheckbox {
                 frame.underlay,
                 cx,
                 cy,
-                r.w * 0.60,
+                r.w * 0.58,
                 chk,
-                Color::from_rgba8(255, 255, 255, (chk * 252.0).round() as u8),
+                Color::from_rgba8(255, 255, 255, (chk * 255.0).round() as u8),
             );
         } else {
             KitPainter::stroke_rounded_rect(
@@ -1356,27 +1403,37 @@ impl GlassCheckbox {
             );
         }
 
-        // 2. 恒常清澈水晶玻璃帽（静息亦存在，按压放大微胀）
+        // 2. 恒常清澈水晶玻璃帽（按尺寸比例收敛折射与斜角，彻底消除 18–22px 小方框边缘锯齿与双环伪影）
         let mut style = GlassStyle::crystal_clear_button(
             r.h,
             frame.palette.clear_glass_tint(),
-            0.04 + 0.04 * press,
+            0.03 + 0.03 * press,
             press,
         );
         style.corner_radius = radius;
         style.corner_radii = [radius; 4];
         style.blur_lod = 0.0;
-        style.blur_edge = 0.35;
-        style.refraction_px = 10.5 + 5.0 * press;
-        style.magnification = 0.14 * (0.45 + 0.55 * press);
-        style.shadow_bleed_px = 14.0;
-        style.shadow_alpha = 0.11;
-        style.outline_rgba = if frame.palette.is_light() {
-            [0.0, 0.0, 0.0, 0.14]
+        style.blur_edge = 0.0;
+        style.refraction_px = (r.h * 0.14) + 1.8 * press;
+        style.bevel_ratio = 0.28;
+        style.magnification = 0.08 * press;
+        style.dispersion = 0.05;
+        style.inner_shading = 0.35;
+        style.rim_intensity = 0.50;
+        style.caustic_strength = 0.05;
+        style.shadow_bleed_px = 12.0;
+        style.shadow_alpha = 0.10;
+        if chk > 0.5 {
+            style.outline_rgba = [0.0, 0.0, 0.0, 0.0];
+            style.outline_width_px = 0.0;
         } else {
-            [1.0, 1.0, 1.0, 0.24]
-        };
-        style.outline_width_px = 0.85;
+            style.outline_rgba = if frame.palette.is_light() {
+                [0.0, 0.0, 0.0, 0.14]
+            } else {
+                [1.0, 1.0, 1.0, 0.24]
+            };
+            style.outline_width_px = 0.85;
+        }
         frame.push_glass(r, style);
 
         if !self.label.is_empty() {

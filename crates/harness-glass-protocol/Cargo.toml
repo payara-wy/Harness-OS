@@ -2,6 +2,7 @@
 name = "harness-glass-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Wayland z_glass_shell_v1 wire protocol bindings (server & client) generated from glass_shell_v1.xml"
 

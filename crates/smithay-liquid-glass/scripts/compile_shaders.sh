@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Optional manual SPIR-V compilation helper (normally handled automatically by build.rs via shaderc/glslc).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,11 +14,13 @@ fi
 for src in \
   "${ROOT_DIR}/shaders/downsample13tap.comp" \
   "${ROOT_DIR}/shaders/liquid_glass.vert" \
-  "${ROOT_DIR}/shaders/liquid_glass.frag"
+  "${ROOT_DIR}/shaders/liquid_glass.frag" \
+  "${ROOT_DIR}/shaders/wave_sweep.vert" \
+  "${ROOT_DIR}/shaders/wave_sweep.frag"
 do
   name="$(basename "${src}")"
   echo "Compiling ${name} -> ${name}.spv"
   glslc --target-env=vulkan1.3 -O "${src}" -o "${OUT_DIR}/${name}.spv"
 done
 
-echo "Done. Compiled SPIR-V files are in ${OUT_DIR}"
+echo "Done. Compiled 5 SPIR-V files into ${OUT_DIR}"

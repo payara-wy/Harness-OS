@@ -271,7 +271,7 @@ pub fn run_real_dmabuf_interop_test(
             let adv_ok = app
                 .advertised_formats
                 .contains(&(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR));
-            *client_adv_ok_clone.lock().unwrap() = adv_ok;
+            *client_adv_ok_clone.lock().unwrap_or_else(|e| e.into_inner()) = adv_ok;
 
             let surface = comp.create_surface(&qh, ());
             let glass = gs_shell.get_glass_surface(&surface, &qh, ());
@@ -322,7 +322,7 @@ pub fn run_real_dmabuf_interop_test(
             Ok(())
         };
         if let Err(err) = run() {
-            *client_err_clone.lock().unwrap() = Some(err);
+            *client_err_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
         }
     });
 
@@ -332,7 +332,7 @@ pub fn run_real_dmabuf_interop_test(
         server
             .poll_once()
             .map_err(|e| format!("poll_once during dmabuf interop: {e}"))?;
-        if let Some(err) = client_err.lock().unwrap().clone() {
+        if let Some(err) = client_err.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             let _ = client_handle.join();
             return Err(err);
         }
@@ -341,7 +341,7 @@ pub fn run_real_dmabuf_interop_test(
     // 再泵一次以完成客户端 roundtrip 3
     let _ = server.poll_once();
     let _ = client_handle.join();
-    if let Some(err) = client_err.lock().unwrap().clone() {
+    if let Some(err) = client_err.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Err(err);
     }
 
@@ -419,7 +419,7 @@ pub fn run_real_dmabuf_interop_test(
         ));
     }
 
-    let advertised_argb_linear = *client_adv_ok.lock().unwrap();
+    let advertised_argb_linear = *client_adv_ok.lock().unwrap_or_else(|e| e.into_inner());
     Ok(DmaBufInteropReport {
         device_name: stats.device_name,
         width,
@@ -452,5 +452,132 @@ mod tests {
         assert!(rep.vulkan_imported_zero_copy);
         assert_eq!(rep.overlay_draw_calls, 1);
         assert!(rep.max_color_error <= 2);
+    }
+
+    #[test]
+    fn real_underlay_dmabuf_zero_copy_composite_and_overlay_cache_reuse() {
+        let width = 320u32;
+        let height = 180u32;
+        let cfg = GlassRuntimeConfig {
+            profile: PerformanceProfile::Balanced,
+            dmabuf_mode: DmaBufMode::ForceOn,
+            enable_pipeline_cache: false,
+            ..Default::default()
+        };
+        let mut engine = unsafe {
+            VulkanGlassEngine::new_with_config(width, height, Atmosphere::GalleryDark, &[], false, &cfg)
+        };
+        if !engine.resolved_cfg.use_dmabuf {
+            return;
+        }
+
+        // 1. 导出真实 Underlay DMA-BUF（4 象限纯色校准图案）
+        let (underlay_bgra, expected_rgba) = build_dmabuf_calibration_bgra(width, height);
+        let exported_underlay = unsafe {
+            export_bgra_to_dmabuf(
+                &engine.instance,
+                engine.phys_dev,
+                &engine.device,
+                width,
+                height,
+                &underlay_bgra,
+            )
+        }
+        .expect("export underlay dmabuf");
+        let underlay_dmabuf = exported_underlay
+            .to_dmabuf_data()
+            .expect("clone underlay dmabuf data");
+
+        // 2. 导出真实 Overlay DMA-BUF（全透明前景，仅用于校验同 commit_seq 缓存复用、不重复导入）
+        let transparent_overlay = vec![0u8; (width * height * 4) as usize];
+        let exported_overlay = unsafe {
+            export_bgra_to_dmabuf(
+                &engine.instance,
+                engine.phys_dev,
+                &engine.device,
+                width,
+                height,
+                &transparent_overlay,
+            )
+        }
+        .expect("export overlay dmabuf");
+        let overlay_dmabuf = exported_overlay
+            .to_dmabuf_data()
+            .expect("clone overlay dmabuf data");
+
+        let sweep = smithay_liquid_glass::SweepWaveParams::default();
+        let mut readback = Vec::new();
+        let stats1 = unsafe {
+            engine.render_offscreen_frame_with_dmabufs(
+                &[],
+                1,
+                None,
+                Some(&underlay_dmabuf),
+                &[],
+                1,
+                None,
+                Some(&overlay_dmabuf),
+                &[],
+                &sweep,
+                None,
+                Some(&mut readback),
+            )
+        };
+        assert!(stats1.used_underlay_dmabuf, "Underlay DMA-BUF GPU path must execute");
+        assert!(stats1.used_dmabuf, "Overlay DMA-BUF GPU path must execute");
+        assert!(stats1.ran_downsample_pass, "Pass 2 Compute Mip must run after Underlay DMA-BUF blit");
+
+        // 校验 4 象限 Underlay DMA-BUF 零拷贝混合结果（无 CPU 拷贝，直接经 GPU 渲染至 backdrop_blit + 呈现）
+        let sample_coords = [
+            (width / 8, height / 8),
+            (width - width / 8, height / 8),
+            (width / 8, height - height / 8),
+            (width - width / 8, height - height / 8),
+        ];
+        for (qi, (sx, sy)) in sample_coords.into_iter().enumerate() {
+            let off = ((sy * width + sx) * 4) as usize;
+            let px = [readback[off], readback[off + 1], readback[off + 2]];
+            let exp = expected_rgba[qi];
+            for ch in 0..3 {
+                assert!(
+                    px[ch].abs_diff(exp[ch]) <= 2,
+                    "Underlay DMA-BUF quadrant {qi} mismatch: got={px:?} expected={:?}",
+                    &exp[..3]
+                );
+            }
+        }
+
+        // 3. 第二帧使用相同 overlay_seq=1 与 underlay_seq=1：验证零重新导入（VkImage 句柄完全复用）且静态背景 0 次降采样
+        let img_handle_frame1 = engine
+            .imported_overlay_image_raw()
+            .expect("overlay dmabuf cached image");
+        let stats2 = unsafe {
+            engine.render_offscreen_frame_with_dmabufs(
+                &[],
+                1,
+                None,
+                Some(&underlay_dmabuf),
+                &[],
+                1,
+                None,
+                Some(&overlay_dmabuf),
+                &[],
+                &sweep,
+                None,
+                None,
+            )
+        };
+        let img_handle_frame2 = engine
+            .imported_overlay_image_raw()
+            .expect("overlay dmabuf cached image on frame 2");
+        assert_eq!(
+            img_handle_frame1, img_handle_frame2,
+            "Same commit_seq must reuse cached ImportedDmaBufImage without re-importing"
+        );
+        assert!(stats2.used_dmabuf);
+        assert!(
+            !stats2.ran_downsample_pass,
+            "Static underlay_seq=1 frame 2 must skip Compute Mip"
+        );
     }
 }

@@ -565,6 +565,7 @@ dependencies = [
  "bytemuck",
  "half",
  "harness-glass-protocol",
+ "libc",
  "memmap2",
  "png",
  "raw-window-handle",

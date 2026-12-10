@@ -2,6 +2,7 @@
 name = "smithay-liquid-glass"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Unified Vulkan 1.3 single-backdrop liquid glass renderer for Smithay Wayland compositors"
 

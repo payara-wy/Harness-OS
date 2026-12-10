@@ -2,6 +2,7 @@
 name = "harness-glass-kit"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Complete 21-component Liquid Glass UI & animation kit tailored for Wayland (z_glass_shell_v1 v3) + Vulkan 1.3"
 

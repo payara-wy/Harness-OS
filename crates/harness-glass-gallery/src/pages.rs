@@ -577,7 +577,7 @@ fn render_page_controls_static(frame: &mut GlassFrameBuilder) {
 
     frame.painter.draw_text_left(
         frame.overlay,
-        "Mid-travel crystal lens (0.22x mag + stretch)",
+        "Mid-travel crystal lens (0.08x mag + stretch)",
         ca.x + 22.0,
         ca.y + 170.0,
         294.0,
@@ -609,17 +609,17 @@ fn render_page_controls_static(frame: &mut GlassFrameBuilder) {
         "Shimmer, Bare+Mirror, Pending ring, Done; Rounded & Circle",
     );
 
-    // Bare + Mirror track over gradient strip
+    // Bare + Mirror track over full-height gradient pill (eliminates grey top/bottom shelf inside the thumb)
     KitPainter::fill_gradient_rounded_rect(
         frame.underlay,
-        RectF::new(cb.x + 20.0, cb.y + 114.0, 404.0, 22.0),
-        11.0,
-        Point::from_xy(cb.x + 20.0, cb.y + 114.0),
-        Point::from_xy(cb.x + 424.0, cb.y + 114.0),
+        RectF::new(cb.x + 20.0, cb.y + 106.0, 404.0, 40.0),
+        20.0,
+        Point::from_xy(cb.x + 20.0, cb.y + 106.0),
+        Point::from_xy(cb.x + 424.0, cb.y + 106.0),
         vec![
-            GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 200)),
-            GradientStop::new(0.5, Color::from_rgba8(168, 85, 247, 200)),
-            GradientStop::new(1.0, Color::from_rgba8(249, 115, 22, 200)),
+            GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, 225)),
+            GradientStop::new(0.5, Color::from_rgba8(168, 85, 247, 225)),
+            GradientStop::new(1.0, Color::from_rgba8(249, 115, 22, 225)),
         ],
     );
 
@@ -893,6 +893,9 @@ fn render_page_controls_dynamic(frame: &mut GlassFrameBuilder, t: f32) -> Vec<Re
         "1:1 PARITY 21/21",
         RectF::new(strip.x + 1236.0, strip.y + 115.0, 108.0, 30.0),
     );
+    k_badge.text_rgb = Some([1.0, 1.0, 1.0]);
+    k_badge.dot_rgb = Some([0.76, 0.94, 1.0]);
+    k_badge.tint = 0.06;
     k_badge.marquee_offset = t * 56.0;
     k_badge.render(frame);
 

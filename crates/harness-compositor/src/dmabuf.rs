@@ -86,6 +86,10 @@ pub enum DmaBufImportError {
     UnsupportedFormat(u32),
     #[error("DMA-BUF buffer has no planes or invalid dimensions ({0}x{1})")]
     InvalidBuffer(u32, u32),
+    #[error("Multi-plane DMA-BUF ({0} planes) is not yet supported on non-disjoint single-memory import; falling back to wl_shm")]
+    UnsupportedMultiPlane(usize),
+    #[error("DMA-BUF plane 0 stride ({stride}) is smaller than row width ({min_stride})")]
+    InvalidStride { stride: u32, min_stride: u32 },
     #[error("Failed to duplicate DMA-BUF fd: {0}")]
     FdDup(#[from] std::io::Error),
     #[error("No compatible Vulkan memory type for imported DMA-BUF fd")]
@@ -197,6 +201,20 @@ unsafe fn import_external_fd_with_type(
     if dmabuf.width == 0 || dmabuf.height == 0 || dmabuf.planes.is_empty() {
         return Err(DmaBufImportError::InvalidBuffer(dmabuf.width, dmabuf.height));
     }
+    if dmabuf.planes.len() != 1 {
+        return Err(DmaBufImportError::UnsupportedMultiPlane(dmabuf.planes.len()));
+    }
+    let plane0 = &dmabuf.planes[0];
+    let min_stride = dmabuf
+        .width
+        .checked_mul(4)
+        .ok_or(DmaBufImportError::InvalidBuffer(dmabuf.width, dmabuf.height))?;
+    if plane0.plane_idx != 0 || plane0.stride < min_stride {
+        return Err(DmaBufImportError::InvalidStride {
+            stride: plane0.stride,
+            min_stride,
+        });
+    }
     let vk_format = dmabuf
         .vk_format()
         .ok_or(DmaBufImportError::UnsupportedFormat(dmabuf.format))?;
@@ -206,17 +224,13 @@ unsafe fn import_external_fd_with_type(
         && has_drm_modifiers
         && modifier != DRM_FORMAT_MOD_INVALID;
 
-    let plane_layouts: Vec<vk::SubresourceLayout> = dmabuf
-        .planes
-        .iter()
-        .map(|p| vk::SubresourceLayout {
-            offset: p.offset as vk::DeviceSize,
-            size: 0,
-            row_pitch: p.stride as vk::DeviceSize,
-            array_pitch: 0,
-            depth_pitch: 0,
-        })
-        .collect();
+    let plane_layouts = [vk::SubresourceLayout {
+        offset: plane0.offset as vk::DeviceSize,
+        size: 0,
+        row_pitch: plane0.stride as vk::DeviceSize,
+        array_pitch: 0,
+        depth_pitch: 0,
+    }];
 
     let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
 
@@ -571,5 +585,99 @@ mod tests {
             .contains(&(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)));
         assert!(ADVERTISED_DMABUF_FORMATS
             .contains(&(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)));
+    }
+
+    #[test]
+    fn dmabuf_import_rejects_multiplane_and_invalid_stride_before_touching_vulkan() {
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+        use smithay_liquid_glass::{GlassRuntimeConfig, PerformanceProfile};
+        use crate::vulkan_engine::{Atmosphere, VulkanGlassEngine};
+
+        let cfg = GlassRuntimeConfig {
+            profile: PerformanceProfile::Balanced,
+            enable_pipeline_cache: false,
+            ..Default::default()
+        };
+        let engine = unsafe {
+            VulkanGlassEngine::new_with_config(64, 64, Atmosphere::GalleryDark, &[], false, &cfg)
+        };
+        let f0: OwnedFd = File::open("/dev/null").expect("open /dev/null").into();
+        let f1: OwnedFd = File::open("/dev/null").expect("open /dev/null").into();
+
+        // 多平面（如 Intel/AMD CCS AUX 平面）必须被安全拒绝，回退 wl_shm
+        let multiplane = DmaBufBufferData {
+            width: 64,
+            height: 64,
+            format: DRM_FORMAT_ARGB8888,
+            flags: 0,
+            planes: vec![
+                DmaBufPlane {
+                    fd: f0.try_clone().unwrap(),
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 64 * 4,
+                    modifier: DRM_FORMAT_MOD_LINEAR,
+                },
+                DmaBufPlane {
+                    fd: f1,
+                    plane_idx: 1,
+                    offset: 0,
+                    stride: 64,
+                    modifier: DRM_FORMAT_MOD_LINEAR,
+                },
+            ],
+        };
+        let err = unsafe {
+            import_dmabuf_to_vulkan(
+                &engine.instance,
+                engine.phys_dev,
+                &engine.device,
+                engine.hw_caps.has_drm_modifiers,
+                &multiplane,
+            )
+        }
+        .err()
+        .expect("multi-plane dmabuf must be rejected cleanly");
+        assert!(
+            matches!(err, DmaBufImportError::UnsupportedMultiPlane(2)),
+            "expected UnsupportedMultiPlane(2), got {err:?}"
+        );
+
+        // stride < width * 4 必须被安全拒绝
+        let bad_stride = DmaBufBufferData {
+            width: 64,
+            height: 64,
+            format: DRM_FORMAT_ARGB8888,
+            flags: 0,
+            planes: vec![DmaBufPlane {
+                fd: f0,
+                plane_idx: 0,
+                offset: 0,
+                stride: 128, // < 64 * 4 = 256
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            }],
+        };
+        let err2 = unsafe {
+            import_dmabuf_to_vulkan(
+                &engine.instance,
+                engine.phys_dev,
+                &engine.device,
+                engine.hw_caps.has_drm_modifiers,
+                &bad_stride,
+            )
+        }
+        .err()
+        .expect("under-sized stride dmabuf must be rejected cleanly");
+        assert!(
+            matches!(
+                err2,
+                DmaBufImportError::InvalidStride {
+                    stride: 128,
+                    min_stride: 256
+                }
+            ),
+            "expected InvalidStride {{ stride: 128, min_stride: 256 }}, got {err2:?}"
+        );
     }
 }

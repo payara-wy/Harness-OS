@@ -10,13 +10,14 @@ Zero browser engine, zero Electron, zero WebGL, zero OS/kernel scaffolding — *
 
 - **Native Wayland Protocol (`z_glass_shell_v1` v3)**: Dual-surface architecture (`underlay_surface` for refracted tracks/marquees/drums + `overlay_surface` bound to `z_glass_surface_v1`) commits 256-byte `std430` glass instances and full-screen Pass 5 wave/gather uniforms atomically with `wl_surface.commit()` for zero-frame-lag tracking.
 - **Vulkan 1.3 Five-Pass Dynamic Rendering Engine**:
-  1. **Pass 1 — Backdrop & Underlay**: Renders scene backdrop + client `underlay_surface` into HDR `R16G16B16A16_SFLOAT` mip 0.
-  2. **Pass 2 — 13-Tap Compute Mip Pyramid**: Half-resolution dual-filter downsample (`backdrop_downsample.comp`), skipped automatically on static backdrops (zero idle blur overhead).
+  1. **Pass 1 — Backdrop & Underlay**: Renders scene backdrop + client `underlay_surface` (via pooled `wl_shm` or zero-copy `zwp_linux_dmabuf_v1`) into HDR `R16G16B16A16_SFLOAT` mip 0.
+  2. **Pass 2 — 13-Tap Compute Mip Pyramid**: Half-resolution dual-filter downsample (`downsample13tap.comp`), skipped automatically on static backdrops (zero idle blur overhead).
   3. **Pass 3 — Single Instanced SDF Metaball Glass Draw**: Renders all 21 components in a single Vulkan draw call (`liquid_glass.frag`) with Snell edge refraction, RGB chromatic dispersion, center magnification (`pressedLens`), up to 4 orbiting smooth-min SDF droplets, seamless morphing blobs (`GlassMorphBlob`), independent 4-corner radii, and localized press-light conduction.
   4. **Pass 4 — Crisp Foreground Overlay**: Composites client typography & vector icons cleanly above the glass.
   5. **Pass 5 — Full-Screen Wave Sweep & Page Gather**: Executes `wave_sweep.frag` for 4-color refractive waves (`Top`/`Bottom`/`Left`/`Right`/`Center` ring + `dusk`) and `origin_mode = 5` gravitational page lean + 40px ring blur + outward ripple (`GlassGather`, used by `GlassToaster` & `GlassSweep`).
 
 - **Unified SF Pro Typography (`SF Pro Text` & `SF Pro Display`)**: `KitPainter` automatically loads locally installed Apple SF Pro fonts (`~/.local/share/fonts/SFPro`, `assets/fonts`, or `LIQUID_GLASS_FONT_DIR`) and switches optical families per Apple HIG (`SF Pro Text` below 20pt, `SF Pro Display` at ≥20pt). On a fresh personal Linux machine, run `./scripts/install-sf-pro.sh` (personal, non-commercial use).
+- **Toolchain Requirement (MSRV)**: Requires **Rust 1.88+** (`rust-version = "1.88"` declared in workspace `Cargo.toml`, using `slice::as_chunks` / `as_chunks_mut`), a Vulkan 1.3 driver (or Mesa `lavapipe`), and `glslc` (or bundled precompiled SPIR-V via `build.rs`).
 
 ---
 
@@ -25,14 +26,14 @@ Zero browser engine, zero Electron, zero WebGL, zero OS/kernel scaffolding — *
 ```text
 .
 ├── Cargo.toml
-├── scripts/dev-check.sh             # Strict clippy (-D warnings), tests, DRM probe & E2E renders
-├── scripts/install-sf-pro.sh        # Personal-use installer for official Apple SF Pro fonts
+├── scripts/dev-check.sh             # Strict clippy (-D warnings), tests, DRM/Vulkan readiness probe & E2E renders
+├── scripts/install-sf-pro.sh        # Personal-use installer for official Apple SF Pro fonts (supports SHA-256 verification)
 ├── docs/ARCHITECTURE.md             # Deep dive into Wayland v3 + Vulkan 1.3 5-pass pipeline
 └── crates/
     ├── smithay-liquid-glass/        # Vulkan 1.3 optical engine, 256B std430 SSBO & GLSL→SPIR-V shaders
     ├── harness-glass-protocol/      # Native Wayland z_glass_shell_v1 v3 XML + server/client bindings
     ├── harness-glass-kit/           # Complete 21-component UI kit, analytical spring physics & 2D vector canvas
-    ├── harness-compositor/          # Native Wayland compositor & Vulkan 1.3 5-pass host runtime
+    ├── harness-compositor/          # Native Wayland compositor, Vulkan 1.3 5-pass host runtime & DRM/KMS readiness probe
     └── harness-glass-gallery/       # Interactive 4-page 21/21 component Light & Dark showcase client
 ```
 

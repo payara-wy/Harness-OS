@@ -11,11 +11,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 ash = "0.38"
 bytemuck = { version = "1.16", features = ["derive"] }
+libc = "0.2"
 thiserror = "1.0"
 wayland-server = "0.31"
 wayland-client = "0.31"

@@ -388,26 +388,40 @@ fn main() {
                     &runtime_cfg,
                 );
                 let underlay_slice = frame.underlay_bgra.as_deref().map(|v| v.as_slice());
-                let overlay_slice = Some(frame.bgra_pixels.as_slice());
-                let stats = engine.render_offscreen_png(
+                let overlay_slice = if frame.bgra_pixels.is_empty() {
+                    None
+                } else {
+                    Some(frame.bgra_pixels.as_slice())
+                };
+                let stats = engine.render_offscreen_frame_with_dmabufs(
                     &frame.glass_instances,
                     frame.underlay_seq,
                     underlay_slice,
+                    frame.underlay_dmabuf.as_deref(),
+                    &frame.underlay_damage,
                     frame.commit_seq,
                     overlay_slice,
+                    frame.overlay_dmabuf.as_deref(),
+                    &frame.overlay_damage,
                     &frame.sweep,
-                    &out_path,
+                    Some(&out_path),
+                    None,
                 );
 
                 // 第二帧验证：静态背景（含相同 Underlay）不触发 13-Tap Compute 降采样（日常模糊开销 = 0）
-                let stats_static = engine.render_offscreen_png(
+                let stats_static = engine.render_offscreen_frame_with_dmabufs(
                     &frame.glass_instances,
                     frame.underlay_seq,
                     underlay_slice,
+                    frame.underlay_dmabuf.as_deref(),
+                    &frame.underlay_damage,
                     frame.commit_seq,
                     overlay_slice,
+                    frame.overlay_dmabuf.as_deref(),
+                    &frame.overlay_damage,
                     &frame.sweep,
-                    &out_path,
+                    Some(&out_path),
+                    None,
                 );
 
                 println!("=== Liquid Glass Kit · Wayland + Vulkan 1.3 End-to-End Verification ===");

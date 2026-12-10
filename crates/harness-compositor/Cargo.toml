@@ -2,12 +2,14 @@
 name = "harness-compositor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Native Wayland compositor + Vulkan 1.3 Liquid Glass host renderer"
 
 [dependencies]
 ash.workspace = true
 bytemuck.workspace = true
+libc.workspace = true
 thiserror.workspace = true
 wayland-server.workspace = true
 wayland-client.workspace = true

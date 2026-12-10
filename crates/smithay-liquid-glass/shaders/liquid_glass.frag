@@ -106,20 +106,63 @@ vec2 pxToUv(vec2 px) {
     return clamp(px / pc.uScreenSize, 0.0005, 0.9995);
 }
 
-// 统一背景采样：Half-Mip 模式下，rawLod < 1.0 时直接采样全分辨率 uBackdropSharp（彻底消除半分辨率对清澈透镜文字的 2× 模糊），
-// rawLod >= 1.0 时沿用 5 级 Half-Mip 金字塔，零额外显存/带宽开销且保留 4× Compute Mip 加速！
+// 5-tap 优化 Catmull-Rom 双三次锐利采样（全分辨率 uBackdropSharp）：
+// - 像素中心对齐时（f=0）100% 位等价直采；
+// - 凸透镜放大（Tabs/Slider/Switch）与弧缘折射（Badge/DateReel/Checkbox）时通过负瓣抵消双线性糊化，保持 SF Pro 笔画锐利！
+vec3 sampleSharpBicubic(vec2 uv) {
+    vec2 texSize = vec2(textureSize(uBackdropSharp, 0));
+    vec2 invTexSize = 1.0 / texSize;
+    vec2 pos = uv * texSize - 0.5;
+    vec2 base = floor(pos);
+    vec2 f = pos - base;
+
+    // 稍强锐度张力 C = 0.65，消除 1x 分辨率透镜轻度放大时的软边
+    const float C = 0.65;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = C * (-f + 2.0 * f2 - f3);
+    vec2 w1 = 1.0 + (C - 3.0) * f2 + (2.0 - C) * f3;
+    vec2 w2 = C * f + (3.0 - 2.0 * C) * f2 + (C - 2.0) * f3;
+    vec2 w3 = C * (-f2 + f3);
+
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 minUv = invTexSize * 0.5;
+    vec2 maxUv = 1.0 - minUv;
+    vec2 tc0  = clamp((base - 0.5) * invTexSize, minUv, maxUv);
+    vec2 tc12 = clamp((base + 0.5 + o12) * invTexSize, minUv, maxUv);
+    vec2 tc3  = clamp((base + 2.5) * invTexSize, minUv, maxUv);
+
+    vec3 c = vec3(0.0);
+    c += texture(uBackdropSharp, vec2(tc12.x, tc0.y)).rgb  * (w12.x * w0.y);
+    c += texture(uBackdropSharp, vec2(tc0.x,  tc12.y)).rgb * (w0.x  * w12.y);
+    c += texture(uBackdropSharp, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y);
+    c += texture(uBackdropSharp, vec2(tc3.x,  tc12.y)).rgb * (w3.x  * w12.y);
+    c += texture(uBackdropSharp, vec2(tc12.x, tc3.y)).rgb  * (w12.x * w3.y);
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp(c / max(wSum, 1e-5), 0.0, 1.0);
+}
+
+// 统一背景采样：rawLod <= 0.02 时始终经全分辨率 uBackdropSharp 双三次锐利直采（Full-Mip 与 Half-Mip 均生效），
+// 0.02 < rawLod < 1.0 平滑过渡至 Mip 金字塔，rawLod >= 1.0 沿用 13-Tap Mip 金字塔，兼顾极致清晰度与 4× Compute Mip 加速！
 vec3 sampleBackdrop(vec2 uv, float rawLod) {
     float clamped = max(rawLod, 0.0);
+    if (clamped <= 0.02) {
+        return sampleSharpBicubic(uv);
+    }
     if (pc.uMipLodBias < -0.5) {
-        if (clamped <= 0.02) {
-            return texture(uBackdropSharp, uv).rgb;
-        }
         if (clamped < 1.0) {
-            vec3 sharp = texture(uBackdropSharp, uv).rgb;
+            vec3 sharp = sampleSharpBicubic(uv);
             vec3 half0 = textureLod(uBackdropMip, uv, 0.0).rgb;
             return mix(sharp, half0, clamped);
         }
         return textureLod(uBackdropMip, uv, clamped - 1.0).rgb;
+    }
+    if (clamped < 1.0) {
+        vec3 sharp = sampleSharpBicubic(uv);
+        vec3 mip1 = textureLod(uBackdropMip, uv, 1.0).rgb;
+        return mix(sharp, mip1, clamped);
     }
     return textureLod(uBackdropMip, uv, clamped).rgb;
 }
@@ -146,7 +189,8 @@ void main() {
     float press = clamp(inst.optics.w, 0.0, 1.0);
     float bevelRatio = (inst.optics.z > 0.01) ? inst.optics.z : 0.42;
     float bevelBase = refH * bevelRatio;
-    float bevel = max(mix(bevelBase, min(refH * 0.52, bevelBase * 1.23), press), 8.0);
+    float minBevel = min(refH * 0.36, 6.0);
+    float bevel = max(mix(bevelBase, min(refH * 0.52, bevelBase * 1.23), press), minBevel);
 
     float frost = clamp(inst.surface_fx.x, 0.0, 1.0);
     float innerScale = inst.surface_fx.y;
@@ -184,31 +228,37 @@ void main() {
         return;
     }
 
-    // 2. 凸面穹顶 3D 法线与外法向量（复用 dist / distX / distY，将每像素 SDF 求值从 6 次降至 3 次，数学 100% 位等价）
-    float e = max(1.25 * scale, 0.65);
-    float distX = evalShape(p + vec2(e, 0.0), inst, halfSize, hasDrops, hasBlob);
-    float distY = evalShape(p + vec2(0.0, e), inst, halfSize, hasDrops, hasBlob);
-    float h  = domeHeightFromDist(dist, bevel);
-    float hx = domeHeightFromDist(distX, bevel);
-    float hy = domeHeightFromDist(distY, bevel);
-    vec2 gradH = vec2(hx - h, hy - h) / e;
+    // 2. 凸面穹顶 3D 法线与对称外法向量（中心差分彻底消除 18–28px 小控件单侧偏移导致的圆角光影不对称）
+    float e = clamp(0.75 * scale, 0.35, 0.85);
+    float distXp = evalShape(p + vec2(e, 0.0), inst, halfSize, hasDrops, hasBlob);
+    float distXm = evalShape(p - vec2(e, 0.0), inst, halfSize, hasDrops, hasBlob);
+    float distYp = evalShape(p + vec2(0.0, e), inst, halfSize, hasDrops, hasBlob);
+    float distYm = evalShape(p - vec2(0.0, e), inst, halfSize, hasDrops, hasBlob);
+    float h   = domeHeightFromDist(dist, bevel);
+    float hXp = domeHeightFromDist(distXp, bevel);
+    float hXm = domeHeightFromDist(distXm, bevel);
+    float hYp = domeHeightFromDist(distYp, bevel);
+    float hYm = domeHeightFromDist(distYm, bevel);
+    vec2 gradH = vec2(hXp - hXm, hYp - hYm) / (2.0 * e);
     vec3 normal = normalize(vec3(-gradH * 42.0 * scale, 1.0));
 
-    vec2 rawDir = vec2(distX - dist, distY - dist);
+    vec2 rawDir = vec2(distXp - distXm, distYp - distYm);
     float dirLen = length(rawDir);
     vec2 dir = (dirLen > 1e-5) ? (rawDir / dirLen) : vec2(0.0, -1.0);
 
     float depth = clamp(1.0 - h, 0.0, 1.0);
-    float edge = 1.0 - smoothstep(0.0, bevel * 0.35, -dist);
+    float edge = 1.0 - smoothstep(0.0, bevel * 0.42, -dist);
 
     bool isTinted = inst.optics.x >= 0.5;
     vec3 glass;
 
     if (!isTinted) {
-        // 3A. Clear 通透水晶材质：中心凸透镜放大（Tabs/Slider/DateReel）+ 边缘弯曲折射 + RGB 色散
+        // 3A. Clear 通透水晶材质：中心凸透镜放大（Tabs/Slider/DateReel）+ 物理限幅边缘弯曲折射 + RGB 色散
+        // 限幅 effRefract <= 0.44 * shortSide，防止大折射率小胶囊光线越过中轴线折叠产生反向重影与 1px 锯齿压缩
         float mag = max(inst.params.w, 0.0);
         vec2 magPos = centerPx + vLocalPos / (mag * h + 1.0);
-        vec2 bend = -dir * inst.params.z * pow(edge, 1.6);
+        float effRefract = min(inst.params.z, shortSide * 0.44);
+        vec2 bend = -dir * effRefract * pow(edge, 1.45);
         float split = max(inst.optics.y, 0.0) * 0.35;
         float rawLod = mix(inst.params.x, inst.params.y, pow(edge, 1.3));
 
@@ -223,8 +273,9 @@ void main() {
         }
         bg = adjustSaturationAndRollOff(bg, inst.extra.x, inst.extra.y);
 
-        // 顶部摄影棚反射衰减（随 frost 减弱：静息纯白胶囊无顶暗）
-        float top = ((1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * 0.18 + 0.02) * (1.0 - frost);
+        // 顶部摄影棚反射衰减（随 frost 减弱：静息纯白胶囊无顶暗；清澈小控件按比例收敛防顶灰）
+        float topScale = smoothstep(14.0, 44.0, shortSide);
+        float top = ((1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * (0.09 + 0.09 * topScale) + 0.015) * (1.0 - frost);
         bg *= dim3(1.0 - vec3(1.0, 1.0, 0.72) * top);
 
         glass = mix(bg, inst.tint.rgb, inst.tint.a);
@@ -258,12 +309,12 @@ void main() {
         glass *= dim1(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * innerStrength * 1.5);
     }
 
-    // 5. 锐利内高光线 + 6次幂菲涅尔 + 光标追光偏转
+    // 5. 锐利内高光线 + 6次幂菲涅尔 + 光标追光偏转（小控件按短边比例缩放线宽，保持宝石级平滑高光）
     if (rimIntensity > 0.001) {
         float fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
-        float rimW = max(1.1, scale);
-        float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dist + rimW * 1.8));
-        float fall = exp(-(p.y / (30.0 * scale)) * (p.y / (30.0 * scale)));
+        float rimW = clamp(shortSide * 0.042, 0.68, 1.25);
+        float rimLine = 1.0 - smoothstep(0.0, rimW * 1.45, abs(dist + rimW * 1.35));
+        float fall = exp(-(p.y / max(30.0 * scale, 8.0)) * (p.y / max(30.0 * scale, 8.0)));
         float studio = right * right * fall * 0.90 + down * down * 0.22 + left * left * 0.55 + up * up * 0.32;
 
         vec2 toPtr = pc.uPointerPos - centerPx;
@@ -279,9 +330,11 @@ void main() {
         glass += vec3(1.0) * (rimLine * rimDir * rimIntensity + fresnel * front * 0.12 * (rimIntensity / 0.58));
 
         float toDiag = abs(dir.x + dir.y);
-        float along = max(-dist, 0.0) / (1.22 * sqrt(max(1.0, toDiag)));
+        float diagWidth = clamp(shortSide * 0.045, 0.72, 1.22);
+        float along = max(-dist, 0.0) / (diagWidth * sqrt(max(1.0, toDiag)));
         if (along < 1.0) {
-            glass = mix(glass, vec3(1.0), 0.34 * (1.0 - frost * 0.7) * pow(min(1.0, toDiag), 1.5) * (1.0 - pow(along, 1.5)));
+            float diagStrength = 0.26 * smoothstep(14.0, 36.0, shortSide) + 0.08;
+            glass = mix(glass, vec3(1.0), diagStrength * (1.0 - frost * 0.7) * pow(min(1.0, toDiag), 1.5) * (1.0 - pow(along, 1.5)));
         }
     }
 

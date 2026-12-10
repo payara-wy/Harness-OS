@@ -199,7 +199,8 @@ impl GlassStyle {
     /// 预设：Slider / Switch / Tabs 的 `pressedLens` 动态形变材质（`frost_at_rest`: 1.0 = 静息白胶囊，按下变为通透放大水晶镜）
     pub fn morphing_lens(height: f32, press: f32, frost_at_rest: f32, magnification: f32, light_mode: bool) -> Self {
         let pc = press.clamp(0.0, 1.0);
-        let frost = (frost_at_rest * (1.0 - pc)).clamp(0.0, 1.0);
+        // press >= 0.80 时完全清澈（frost = 0），杜绝半透明雾化与边缘 Half-Mip 模糊污染透镜内文字
+        let frost = (frost_at_rest * (1.0 - (pc * 1.25).min(1.0))).clamp(0.0, 1.0);
         let clear = 1.0 - frost;
         let scale = (height / 120.0).max(0.24);
         let r = height * 0.5;
@@ -207,26 +208,26 @@ impl GlassStyle {
         Self {
             corner_radii: [r; 4],
             corner_radius: r,
-            // 按压态（frost → 0）透镜光学中心严格 0 模糊，确保折射放大文字（Tabs/Slider/Switch）锐利无糊；
-            // 随 frost 二次递增平滑过渡到静息态磨砂胶囊。
+            // 清澈态（frost == 0）中心与边缘均严格 0 模糊，确保折射放大文字（Tabs/Slider/Switch/SlideToConfirm）全幅锐利；
+            // 仅在静息磨砂态（frost > 0）平滑增加磨砂模糊。
             blur_lod: 2.8 * frost * frost,
-            blur_edge: 0.45 + 2.4 * frost,
-            refraction_px: (6.0 + (40.0 - 6.0) * pc) * scale * (0.08 + 0.92 * clear),
+            blur_edge: 2.2 * frost,
+            refraction_px: (5.0 + (26.0 - 5.0) * pc) * scale * (0.08 + 0.92 * clear),
             magnification: magnification * pc.max(0.25 * clear),
-            rim_width_px: (50.4 + (62.0 - 50.4) * pc) * scale,
-            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.04 + 0.90 * frost],
-            saturation: 1.12,
+            rim_width_px: (44.0 + (54.0 - 44.0) * pc) * scale,
+            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.02 + 0.92 * frost],
+            saturation: 1.10,
             luminance_roll_off: 0.0,
-            shadow_bleed_px: 38.0 * scale.max(0.55),
+            shadow_bleed_px: 34.0 * scale.max(0.55),
             shadow_alpha: 0.14 * (0.55 + 0.45 * pc) * (0.18 + 0.82 * clear),
             material: GlassMaterial::Clear,
-            dispersion: 0.14 * clear,
-            bevel_ratio: 0.42 + 0.10 * pc,
+            dispersion: 0.12 * clear,
+            bevel_ratio: 0.30 + 0.06 * pc,
             press_amount: pc,
             frost_amount: frost,
-            inner_shading: clear,
-            rim_intensity: 0.58 * (0.12 + 0.88 * clear),
-            caustic_strength: 0.09 * clear,
+            inner_shading: 0.78 * clear,
+            rim_intensity: 0.56 * (0.12 + 0.88 * clear),
+            caustic_strength: 0.08 * clear,
             ..Default::default()
         }
     }

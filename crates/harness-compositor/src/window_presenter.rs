@@ -19,7 +19,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::vulkan_engine::{Atmosphere, VulkanGlassEngine};
-use crate::wayland_server::WaylandCompositorServer;
+use crate::wayland_server::{DeferredWlBufferRelease, WaylandCompositorServer};
 use smithay_liquid_glass::GlassRuntimeConfig;
 
 struct FrameSlot {
@@ -27,12 +27,17 @@ struct FrameSlot {
     render_finished: vk::Semaphore,
     in_flight: vk::Fence,
     cmd_buf: vk::CommandBuffer,
+    /// 当前槽位在途 GPU 命令缓冲引用的零拷贝 DMA-BUF 释放令牌：
+    /// 仅当下一轮 `wait_for_fences(&[slot.in_flight])` 完成后清空，保证 GPU 读完才发送 `wl_buffer.release()`！
+    held_dmabuf_releases: Vec<Arc<DeferredWlBufferRelease>>,
 }
 
 struct SwapchainState {
     surface_loader: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
     surface: vk::SurfaceKHR,
+    surface_format: vk::SurfaceFormatKHR,
+    extent: vk::Extent2D,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
@@ -41,6 +46,7 @@ struct SwapchainState {
     frame_slots: Vec<FrameSlot>,
     current_slot: usize,
     present_mode: vk::PresentModeKHR,
+    needs_recreate: bool,
 }
 
 struct InteractiveApp {
@@ -56,7 +62,118 @@ struct InteractiveApp {
     last_frame: Instant,
 }
 
+struct BuiltSwapchain {
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    extent: vk::Extent2D,
+    present_mode: vk::PresentModeKHR,
+}
+
 impl InteractiveApp {
+    unsafe fn create_swapchain_objects(
+        engine: &VulkanGlassEngine,
+        surface_loader: &ash::khr::surface::Instance,
+        swapchain_loader: &ash::khr::swapchain::Device,
+        surface: vk::SurfaceKHR,
+        chosen_fmt: vk::SurfaceFormatKHR,
+        desired_extent: vk::Extent2D,
+        old_swapchain: vk::SwapchainKHR,
+    ) -> Option<BuiltSwapchain> {
+        let caps = surface_loader
+            .get_physical_device_surface_capabilities(engine.phys_dev, surface)
+            .ok()?;
+        let extent = if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX
+        {
+            caps.current_extent
+        } else {
+            vk::Extent2D {
+                width: desired_extent
+                    .width
+                    .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                height: desired_extent
+                    .height
+                    .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            }
+        };
+        if extent.width == 0 || extent.height == 0 {
+            return None;
+        }
+
+        let present_modes = surface_loader
+            .get_physical_device_surface_present_modes(engine.phys_dev, surface)
+            .unwrap_or_else(|_| vec![vk::PresentModeKHR::FIFO]);
+        let chosen_present = engine.resolved_cfg.present_mode.pick(&present_modes);
+
+        let frames_in_flight = engine.resolved_cfg.frames_in_flight.clamp(1, 3);
+        let desired_images = (caps.min_image_count + 1).max(frames_in_flight as u32);
+        let image_count = if caps.max_image_count > 0 {
+            desired_images.min(caps.max_image_count)
+        } else {
+            desired_images.min(4)
+        };
+
+        let mut swap_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if engine.hw_caps.is_software_or_vm
+            && chosen_fmt.format == vk::Format::B8G8R8A8_UNORM
+            && caps
+                .supported_usage_flags
+                .contains(vk::ImageUsageFlags::TRANSFER_DST)
+        {
+            swap_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+        }
+        let sc_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(surface)
+            .min_image_count(image_count)
+            .image_format(chosen_fmt.format)
+            .image_color_space(chosen_fmt.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(swap_usage)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(chosen_present)
+            .clipped(true)
+            .old_swapchain(old_swapchain);
+        let swapchain = swapchain_loader.create_swapchain(&sc_info, None).ok()?;
+        let Ok(images) = swapchain_loader.get_swapchain_images(swapchain) else {
+            swapchain_loader.destroy_swapchain(swapchain, None);
+            return None;
+        };
+        let mut views = Vec::with_capacity(images.len());
+        for &img in &images {
+            let Ok(v) = engine.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(chosen_fmt.format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            ) else {
+                for created in views {
+                    engine.device.destroy_image_view(created, None);
+                }
+                swapchain_loader.destroy_swapchain(swapchain, None);
+                return None;
+            };
+            views.push(v);
+        }
+        Some(BuiltSwapchain {
+            swapchain,
+            images,
+            views,
+            extent,
+            present_mode: chosen_present,
+        })
+    }
+
     fn init_vulkan_window(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
             .with_title("Liquid Glass Kit — Wayland + Vulkan 1.3 21-Component Gallery")
@@ -70,100 +187,73 @@ impl InteractiveApp {
             ash_window::enumerate_required_extensions(display_handle).expect("vulkan window exts");
 
         unsafe {
-            let engine = VulkanGlassEngine::new_with_config(
-                self.width,
-                self.height,
-                self.atmosphere,
-                required_exts,
-                true,
-                &self.runtime_cfg,
-            );
-            let surface_loader = ash::khr::surface::Instance::new(&engine.entry, &engine.instance);
+            // 先创建 Instance + Surface 并探测真实支持的 Swapchain 色彩格式，再构建匹配格式的 Dynamic Rendering 管线
+            let (entry, instance) = VulkanGlassEngine::create_vulkan_instance(required_exts);
+            let (phys_dev, queue_family_idx, props) =
+                VulkanGlassEngine::pick_vulkan_13_physical_device(&instance);
+
+            let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
             let surface = ash_window::create_surface(
-                &engine.entry,
-                &engine.instance,
+                &entry,
+                &instance,
                 display_handle,
                 window_handle,
                 None,
             )
             .expect("create VkSurfaceKHR");
 
-            let caps = surface_loader
-                .get_physical_device_surface_capabilities(engine.phys_dev, surface)
-                .expect("surface caps");
             let formats = surface_loader
-                .get_physical_device_surface_formats(engine.phys_dev, surface)
+                .get_physical_device_surface_formats(phys_dev, surface)
                 .expect("surface formats");
             let chosen_fmt = formats
                 .iter()
                 .copied()
                 .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+                .or_else(|| {
+                    formats
+                        .iter()
+                        .copied()
+                        .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
+                })
                 .unwrap_or(formats[0]);
 
-            let present_modes = surface_loader
-                .get_physical_device_surface_present_modes(engine.phys_dev, surface)
-                .unwrap_or_else(|_| vec![vk::PresentModeKHR::FIFO]);
-            let chosen_present = engine.resolved_cfg.present_mode.pick(&present_modes);
+            let engine = VulkanGlassEngine::new_with_instance_and_format(
+                entry,
+                instance,
+                phys_dev,
+                queue_family_idx,
+                props,
+                self.width,
+                self.height,
+                self.atmosphere,
+                true,
+                chosen_fmt.format,
+                &self.runtime_cfg,
+            );
 
-            let frames_in_flight = engine.resolved_cfg.frames_in_flight.clamp(1, 3);
-            let desired_images = (caps.min_image_count + 1).max(frames_in_flight as u32);
-            let image_count = if caps.max_image_count > 0 {
-                desired_images.min(caps.max_image_count)
-            } else {
-                desired_images.min(4)
-            };
-            let extent = vk::Extent2D {
+            let swapchain_loader = ash::khr::swapchain::Device::new(&engine.instance, &engine.device);
+            let desired_extent = vk::Extent2D {
                 width: self.width,
                 height: self.height,
             };
+            let BuiltSwapchain {
+                swapchain,
+                images,
+                views,
+                extent,
+                present_mode: chosen_present,
+            } = Self::create_swapchain_objects(
+                &engine,
+                &surface_loader,
+                &swapchain_loader,
+                surface,
+                chosen_fmt,
+                desired_extent,
+                vk::SwapchainKHR::null(),
+            )
+            .expect("create initial swapchain");
 
-            let swapchain_loader = ash::khr::swapchain::Device::new(&engine.instance, &engine.device);
-            let mut swap_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
-            if engine.hw_caps.is_software_or_vm {
-                swap_usage |= vk::ImageUsageFlags::TRANSFER_DST;
-            }
-            let sc_info = vk::SwapchainCreateInfoKHR::default()
-                .surface(surface)
-                .min_image_count(image_count)
-                .image_format(chosen_fmt.format)
-                .image_color_space(chosen_fmt.color_space)
-                .image_extent(extent)
-                .image_array_layers(1)
-                .image_usage(swap_usage)
-                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .pre_transform(caps.current_transform)
-                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                .present_mode(chosen_present)
-                .clipped(true);
-            let swapchain = swapchain_loader
-                .create_swapchain(&sc_info, None)
-                .expect("create swapchain");
-            let images = swapchain_loader
-                .get_swapchain_images(swapchain)
-                .expect("swapchain images");
-            let views: Vec<_> = images
-                .iter()
-                .map(|&img| {
-                    engine
-                        .device
-                        .create_image_view(
-                            &vk::ImageViewCreateInfo::default()
-                                .image(img)
-                                .view_type(vk::ImageViewType::TYPE_2D)
-                                .format(chosen_fmt.format)
-                                .subresource_range(vk::ImageSubresourceRange {
-                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                    base_mip_level: 0,
-                                    level_count: 1,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                }),
-                            None,
-                        )
-                        .expect("swapchain view")
-                })
-                .collect();
-
+            let frames_in_flight = engine.resolved_cfg.frames_in_flight.clamp(1, 3);
             let cmd_pool = engine
                 .device
                 .create_command_pool(
@@ -172,7 +262,7 @@ impl InteractiveApp {
                         .queue_family_index(engine.queue_family_idx),
                     None,
                 )
-                .unwrap();
+                .expect("create presenter cmd_pool");
             let cmd_bufs = engine
                 .device
                 .allocate_command_buffers(
@@ -181,7 +271,7 @@ impl InteractiveApp {
                         .level(vk::CommandBufferLevel::PRIMARY)
                         .command_buffer_count(frames_in_flight as u32),
                 )
-                .unwrap();
+                .expect("allocate presenter cmd_bufs");
 
             let sem_info = vk::SemaphoreCreateInfo::default();
             let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
@@ -192,6 +282,7 @@ impl InteractiveApp {
                     render_finished: engine.device.create_semaphore(&sem_info, None).unwrap(),
                     in_flight: engine.device.create_fence(&fence_info, None).unwrap(),
                     cmd_buf,
+                    held_dmabuf_releases: Vec::with_capacity(2),
                 });
             }
             let images_in_flight = vec![vk::Fence::null(); images.len()];
@@ -200,10 +291,13 @@ impl InteractiveApp {
             println!("Wayland Socket : {}", self.wl_server.socket_path.display());
             println!("Vulkan Device  : {}", engine.device_name);
             println!(
-                "Runtime Profile: {:?} (frames_in_flight={}, present={:?}, half_mip={}, partial_mip={})",
+                "Swapchain      : {}x{} format={:?} present={:?}",
+                extent.width, extent.height, chosen_fmt.format, chosen_present
+            );
+            println!(
+                "Runtime Profile: {:?} (frames_in_flight={}, half_mip={}, partial_mip={})",
                 engine.resolved_cfg.effective_profile,
                 frames_in_flight,
-                chosen_present,
                 engine.resolved_cfg.use_half_mip,
                 engine.resolved_cfg.partial_damage_mip
             );
@@ -215,6 +309,8 @@ impl InteractiveApp {
                 surface_loader,
                 swapchain_loader,
                 surface,
+                surface_format: chosen_fmt,
+                extent,
                 swapchain,
                 images,
                 views,
@@ -223,15 +319,75 @@ impl InteractiveApp {
                 frame_slots,
                 current_slot: 0,
                 present_mode: chosen_present,
+                needs_recreate: false,
             });
         }
     }
 
+    fn recreate_swapchain(&mut self) -> bool {
+        let (Some(engine), Some(sc)) = (self.engine.as_ref(), self.swapchain.as_mut()) else {
+            return false;
+        };
+        let desired = self
+            .window
+            .as_ref()
+            .map(|w| {
+                let sz = w.inner_size();
+                vk::Extent2D {
+                    width: sz.width,
+                    height: sz.height,
+                }
+            })
+            .unwrap_or(sc.extent);
+        if desired.width == 0 || desired.height == 0 {
+            return false;
+        }
+        unsafe {
+            let _ = engine.device.device_wait_idle();
+            // 设备已完全空闲，安全释放所有槽位上挂起的 DMA-BUF 令牌
+            for slot in &mut sc.frame_slots {
+                slot.held_dmabuf_releases.clear();
+            }
+            let old_swapchain = sc.swapchain;
+            let Some(built) = Self::create_swapchain_objects(
+                engine,
+                &sc.surface_loader,
+                &sc.swapchain_loader,
+                sc.surface,
+                sc.surface_format,
+                desired,
+                old_swapchain,
+            ) else {
+                return false;
+            };
+            for v in sc.views.drain(..) {
+                engine.device.destroy_image_view(v, None);
+            }
+            sc.swapchain_loader.destroy_swapchain(old_swapchain, None);
+            sc.swapchain = built.swapchain;
+            sc.images = built.images;
+            sc.views = built.views;
+            sc.extent = built.extent;
+            sc.present_mode = built.present_mode;
+            sc.images_in_flight = vec![vk::Fence::null(); sc.images.len()];
+            sc.needs_recreate = false;
+        }
+        let _ = self.wl_server.display.flush_clients();
+        true
+    }
+
     fn render_present(&mut self) {
         let _ = self.wl_server.poll_once();
+        if self.swapchain.as_ref().is_some_and(|sc| sc.needs_recreate) && !self.recreate_swapchain()
+        {
+            return;
+        }
         let (Some(engine), Some(sc)) = (self.engine.as_mut(), self.swapchain.as_mut()) else {
             return;
         };
+        if sc.extent.width == 0 || sc.extent.height == 0 {
+            return;
+        }
 
         let frame = self.wl_server.state.latest_frame.clone();
         let slot_idx = sc.current_slot;
@@ -240,52 +396,96 @@ impl InteractiveApp {
         let slot_render_done = sc.frame_slots[slot_idx].render_finished;
         let slot_cmd = sc.frame_slots[slot_idx].cmd_buf;
 
+        let mut trigger_recreate = false;
         unsafe {
-            engine
+            if engine
                 .device
                 .wait_for_fences(&[slot_in_flight], true, u64::MAX)
-                .unwrap();
-            let Ok((img_idx, _)) = sc.swapchain_loader.acquire_next_image(
+                .is_err()
+            {
+                return;
+            }
+            // 当前槽位的上一轮 GPU 提交已彻底完成：安全释放该槽位持有的 DMA-BUF wl_buffer.release() 令牌
+            sc.frame_slots[slot_idx].held_dmabuf_releases.clear();
+
+            let (img_idx, suboptimal_acquire) = match sc.swapchain_loader.acquire_next_image(
                 sc.swapchain,
                 u64::MAX,
                 slot_img_avail,
                 vk::Fence::null(),
-            ) else {
-                return;
+            ) {
+                Ok(pair) => pair,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    sc.needs_recreate = true;
+                    return;
+                }
+                Err(_) => return,
             };
+            if suboptimal_acquire {
+                trigger_recreate = true;
+            }
             let img_i = img_idx as usize;
             // 若该 Swapchain 图像仍被更早槽位引用，先等待其 Fence（标准三缓冲防冲突）
             if sc.images_in_flight[img_i] != vk::Fence::null()
                 && sc.images_in_flight[img_i] != slot_in_flight
             {
-                engine
+                let _ = engine
                     .device
-                    .wait_for_fences(&[sc.images_in_flight[img_i]], true, u64::MAX)
-                    .unwrap();
+                    .wait_for_fences(&[sc.images_in_flight[img_i]], true, u64::MAX);
             }
             sc.images_in_flight[img_i] = slot_in_flight;
 
-            engine.device.reset_fences(&[slot_in_flight]).unwrap();
-            engine
+            if engine.device.reset_fences(&[slot_in_flight]).is_err() {
+                return;
+            }
+            if engine
                 .device
                 .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())
-                .unwrap();
-            engine
+                .is_err()
+            {
+                return;
+            }
+            if engine
                 .device
                 .begin_command_buffer(
                     slot_cmd,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-                .unwrap();
+                .is_err()
+            {
+                return;
+            }
 
             let default_sweep = smithay_liquid_glass::SweepWaveParams::default();
-            let (instances, u_seq, u_pixels, u_dmg, seq, mut pixels, o_dmg, sweep, o_dmabuf) =
-                match &frame {
-                    Some(f) => (
+            let (
+                instances,
+                u_seq,
+                u_pixels,
+                u_dmabuf,
+                u_dmg,
+                seq,
+                mut pixels,
+                o_dmg,
+                sweep,
+                o_dmabuf,
+            ) = match &frame {
+                Some(f) => {
+                    if let Some(rel) = &f.overlay_dmabuf_release {
+                        sc.frame_slots[slot_idx]
+                            .held_dmabuf_releases
+                            .push(Arc::clone(rel));
+                    }
+                    if let Some(rel) = &f.underlay_dmabuf_release {
+                        sc.frame_slots[slot_idx]
+                            .held_dmabuf_releases
+                            .push(Arc::clone(rel));
+                    }
+                    (
                         f.glass_instances.as_slice(),
                         f.underlay_seq,
                         f.underlay_bgra.as_deref().map(|v| v.as_slice()),
+                        f.underlay_dmabuf.as_deref(),
                         f.underlay_damage.as_slice(),
                         f.commit_seq,
                         if f.bgra_pixels.is_empty() {
@@ -296,27 +496,34 @@ impl InteractiveApp {
                         f.overlay_damage.as_slice(),
                         &f.sweep,
                         f.overlay_dmabuf.as_deref(),
-                    ),
-                    None => (
-                        &[][..],
-                        0,
-                        None,
-                        &[][..],
-                        0,
-                        None,
-                        &[][..],
-                        &default_sweep,
-                        None,
-                    ),
-                };
+                    )
+                }
+                None => (
+                    &[][..],
+                    0,
+                    None,
+                    None,
+                    &[][..],
+                    0,
+                    None,
+                    &[][..],
+                    &default_sweep,
+                    None,
+                ),
+            };
             if let Some(dmabuf) = o_dmabuf {
-                if engine.try_bind_overlay_dmabuf(slot_cmd, dmabuf, seq) {
+                // 按 frame_slot 复用已导入的 DMA-BUF（同 seq 零重新导入，零 device_wait_idle 停顿！）
+                if engine.try_bind_overlay_dmabuf_slot(slot_cmd, slot_idx, dmabuf, seq) {
                     pixels = None;
                 }
             }
             let ptr_pos = self.wl_server.state.pointer_pos;
-            let light_mix = if self.wl_server.state.pointer_active { 1.0 } else { 0.35 };
-            let _ = engine.record_composite_to_target_slot(
+            let light_mix = if self.wl_server.state.pointer_active {
+                1.0
+            } else {
+                0.35
+            };
+            let _ = engine.record_composite_to_target_slot_full(
                 slot_cmd,
                 slot_idx,
                 sc.images[img_i],
@@ -325,6 +532,7 @@ impl InteractiveApp {
                 instances,
                 u_seq,
                 u_pixels,
+                u_dmabuf,
                 u_dmg,
                 seq,
                 pixels,
@@ -333,10 +541,14 @@ impl InteractiveApp {
                 ptr_pos,
                 light_mix,
             );
-            engine.device.end_command_buffer(slot_cmd).unwrap();
+            if engine.device.end_command_buffer(slot_cmd).is_err() {
+                return;
+            }
 
             let wait_sems = [slot_img_avail];
-            let wait_stages = [if engine.hw_caps.is_software_or_vm {
+            let wait_stages = [if engine.hw_caps.is_software_or_vm
+                && engine.color_format == vk::Format::B8G8R8A8_UNORM
+            {
                 vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             } else {
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -348,10 +560,13 @@ impl InteractiveApp {
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(&cmds)
                 .signal_semaphores(&signal_sems)];
-            engine
+            if engine
                 .device
                 .queue_submit(engine.queue, &submit, slot_in_flight)
-                .unwrap();
+                .is_err()
+            {
+                return;
+            }
 
             let swapchains = [sc.swapchain];
             let indices = [img_idx];
@@ -359,12 +574,28 @@ impl InteractiveApp {
                 .wait_semaphores(&signal_sems)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            let _ = sc.swapchain_loader.queue_present(engine.queue, &present);
+            match sc.swapchain_loader.queue_present(engine.queue, &present) {
+                Ok(true)
+                | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
+                | Err(vk::Result::SUBOPTIMAL_KHR) => {
+                    trigger_recreate = true;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    trigger_recreate = true;
+                }
+            }
             sc.current_slot = (slot_idx + 1) % sc.frame_slots.len();
+            if trigger_recreate {
+                sc.needs_recreate = true;
+            }
         }
 
         self.wl_server.state.notify_frame_presented();
         let _ = self.wl_server.display.flush_clients();
+        if trigger_recreate {
+            let _ = self.recreate_swapchain();
+        }
     }
 }
 
@@ -383,6 +614,12 @@ impl ApplicationHandler for InteractiveApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(sc) = self.swapchain.as_mut() {
+                    sc.needs_recreate = true;
+                }
+                let _ = self.recreate_swapchain();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.wl_server
                     .state
