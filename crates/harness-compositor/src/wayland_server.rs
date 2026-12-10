@@ -43,8 +43,6 @@ fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------- 异步信号安全 SHM SIGBUS 守卫（对齐 Weston / Smithay wayland::shm） ----------
 
-const MAX_SIGBUS_SLOTS: usize = 32;
-
 struct SigbusSlot {
     base: AtomicUsize,
     end: AtomicUsize,
@@ -61,7 +59,12 @@ impl SigbusSlot {
     }
 }
 
-static SIGBUS_SLOTS: [SigbusSlot; MAX_SIGBUS_SLOTS] = [const { SigbusSlot::new() }; MAX_SIGBUS_SLOTS];
+// 采用 `const` 初始化的线程局部槽位（参考 Weston / Smithay 设计）：
+// 1. SIGBUS 内存缺页信号按 POSIX 规范同步投递至触发访问的当前线程，O(1) 命中且无全局锁竞争；
+// 2. 彻底消除固定 32 槽位耗尽误杀健康 SHM 池的风险，支持任意线程并发与嵌套守卫。
+thread_local! {
+    static TLS_SIGBUS: SigbusSlot = const { SigbusSlot::new() };
+}
 static SIGBUS_INIT: Once = Once::new();
 
 extern "C" fn shm_sigbus_handler(
@@ -74,24 +77,31 @@ extern "C" fn shm_sigbus_handler(
     } else {
         unsafe { (*info).si_addr() as usize }
     };
-    for slot in &SIGBUS_SLOTS {
-        let base = slot.base.load(Ordering::Acquire);
-        let end = slot.end.load(Ordering::Acquire);
-        if base != 0 && fault_addr >= base && fault_addr < end {
-            slot.tripped.store(true, Ordering::Release);
-            unsafe {
-                // 以匿名只读零页原地覆盖被截断的映射区间，确保当前与后续读取不再二次触发 SIGBUS
-                libc::mmap(
-                    base as *mut libc::c_void,
-                    end - base,
-                    libc::PROT_READ,
-                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                );
+    let handled = TLS_SIGBUS
+        .try_with(|slot| {
+            let base = slot.base.load(Ordering::Acquire);
+            let end = slot.end.load(Ordering::Acquire);
+            if base != 0 && fault_addr >= base && fault_addr < end {
+                slot.tripped.store(true, Ordering::Release);
+                unsafe {
+                    // 以匿名只读零页原地覆盖被截断的映射区间，确保当前与后续读取不再二次触发 SIGBUS
+                    libc::mmap(
+                        base as *mut libc::c_void,
+                        end - base,
+                        libc::PROT_READ,
+                        libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                }
+                true
+            } else {
+                false
             }
-            return;
-        }
+        })
+        .unwrap_or(false);
+    if handled {
+        return;
     }
     // 非 SHM 映射区触发的真实 SIGBUS：恢复默认处理器并重新触发，绝不掩盖合成器自身内存缺陷
     unsafe {
@@ -123,39 +133,45 @@ fn page_aligned_len(len: usize) -> usize {
     }
 }
 
-/// 在 `SIGBUS` 守卫保护下读取共享内存切片；若客户端中途 `ftruncate` 截断导致 `SIGBUS`，返回 `Err(())` 而不终止合成器。
+/// 在线程局部 `SIGBUS` 守卫保护下读取共享内存切片；若客户端中途 `ftruncate` 截断导致 `SIGBUS`，返回 `Err(())` 而不终止合成器。
 fn with_sigbus_guard<R>(base: *const u8, len: usize, f: impl FnOnce() -> R) -> Result<R, ()> {
     ensure_sigbus_handler_installed();
     let start = base as usize;
     let end = start.saturating_add(page_aligned_len(len));
 
-    let mut chosen_idx = None;
-    for (idx, slot) in SIGBUS_SLOTS.iter().enumerate() {
-        if slot
-            .base
-            .compare_exchange(0, start, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            slot.tripped.store(false, Ordering::Release);
-            slot.end.store(end, Ordering::Release);
-            chosen_idx = Some(idx);
-            break;
+    let (prev_base, prev_end, prev_tripped) = TLS_SIGBUS.with(|slot| {
+        let pb = slot.base.load(Ordering::Acquire);
+        let pe = slot.end.load(Ordering::Acquire);
+        let pt = slot.tripped.load(Ordering::Acquire);
+        slot.tripped.store(false, Ordering::Release);
+        slot.end.store(end, Ordering::Release);
+        slot.base.store(start, Ordering::Release);
+        (pb, pe, pt)
+    });
+
+    struct TlsSlotRestore {
+        prev_base: usize,
+        prev_end: usize,
+        prev_tripped: bool,
+    }
+    impl Drop for TlsSlotRestore {
+        fn drop(&mut self) {
+            let _ = TLS_SIGBUS.try_with(|slot| {
+                slot.base.store(self.prev_base, Ordering::Release);
+                slot.end.store(self.prev_end, Ordering::Release);
+                slot.tripped.store(self.prev_tripped, Ordering::Release);
+            });
         }
     }
-    let Some(idx) = chosen_idx else {
-        return Err(());
+    let _restore = TlsSlotRestore {
+        prev_base,
+        prev_end,
+        prev_tripped,
     };
 
-    struct SlotRelease(usize);
-    impl Drop for SlotRelease {
-        fn drop(&mut self) {
-            SIGBUS_SLOTS[self.0].end.store(0, Ordering::Release);
-            SIGBUS_SLOTS[self.0].base.store(0, Ordering::Release);
-        }
-    }
-    let _rel = SlotRelease(idx);
     let result = f();
-    if SIGBUS_SLOTS[idx].tripped.load(Ordering::Acquire) {
+    let tripped = TLS_SIGBUS.with(|slot| slot.tripped.load(Ordering::Acquire));
+    if tripped {
         Err(())
     } else {
         Ok(result)
@@ -195,6 +211,7 @@ impl ClientData for HarnessClientData {
 /// 映射到合成器地址空间的 `wl_shm_pool` 共享内存（具备 `fstat` 校验、`F_SEAL_SHRINK` 快速路径与 `SIGBUS` 截断防护）
 pub struct ShmPoolData {
     inner: Mutex<Option<ShmPoolInner>>,
+    shm_resource: Option<wl_shm::WlShm>,
 }
 
 struct ShmPoolInner {
@@ -214,10 +231,20 @@ impl ShmPoolData {
     fn invalid() -> Self {
         Self {
             inner: Mutex::new(None),
+            shm_resource: None,
         }
     }
 
+    #[cfg(test)]
     fn new(fd: OwnedFd, size: usize) -> std::io::Result<Self> {
+        Self::new_with_shm(fd, size, None)
+    }
+
+    fn new_with_shm(
+        fd: OwnedFd,
+        size: usize,
+        shm_resource: Option<wl_shm::WlShm>,
+    ) -> std::io::Result<Self> {
         if size == 0 || size > MAX_SHM_POOL_SIZE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -240,7 +267,19 @@ impl ShmPoolData {
                 size,
                 sealed_shrink,
             })),
+            shm_resource,
         })
+    }
+
+    /// 按 Wayland 协议规范在对应的 `wl_shm` 对象上回报 `wl_shm::Error`（避免在 `wl_surface` 上误发 `wl_shm` 错误码导致枚举错乱）
+    fn post_shm_error(&self, err: wl_shm::Error, msg: &str) {
+        if let Some(shm) = &self.shm_resource {
+            if shm.is_alive() {
+                shm.post_error(err, msg);
+                return;
+            }
+        }
+        eprintln!("[harness-compositor] wl_shm error ({err:?}, shm resource already destroyed): {msg}");
     }
 
     fn logical_size(&self) -> usize {
@@ -438,6 +477,8 @@ pub struct GlassSurfaceUserData {
 #[derive(Clone)]
 pub struct CommittedFrame {
     pub commit_seq: u64,
+    /// 前景 `wl_buffer` 独立递增版本号（仅当客户端 attach 新前景缓冲时递增；纯玻璃面板动画帧保持不变，避免 DMA-BUF 缓存失效！）
+    pub overlay_buffer_seq: u64,
     pub width: u32,
     pub height: u32,
     /// 前景覆盖层 BGRA8 Premultiplied Alpha 像素（`wl_shm` 路径，零拷贝共享引用）
@@ -469,6 +510,7 @@ pub struct CompositorState {
     pub output_scale: f32,
     pub start_time: Instant,
     pub commit_seq: u64,
+    pub overlay_buffer_seq: u64,
     pub underlay_seq: u64,
     pub underlay_bgra: Option<Arc<Vec<u8>>>,
     pub underlay_dmabuf: Option<Arc<DmaBufBufferData>>,
@@ -495,6 +537,7 @@ impl CompositorState {
             output_scale: 1.0,
             start_time: Instant::now(),
             commit_seq: 0,
+            overlay_buffer_seq: 0,
             underlay_seq: 0,
             underlay_bgra: None,
             underlay_dmabuf: None,
@@ -890,14 +933,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                         }
                                     }
                                     Err(ShmCopyError::TruncatedSigbus) => {
-                                        resource.post_error(
-                                            wl_shm::Error::InvalidFd as u32,
+                                        buf_data.pool.post_shm_error(
+                                            wl_shm::Error::InvalidFd,
                                             "wl_shm backing file truncated during read (SIGBUS guarded)",
                                         );
                                     }
                                     Err(ShmCopyError::InvalidBounds) => {
-                                        resource.post_error(
-                                            wl_shm::Error::InvalidStride as u32,
+                                        buf_data.pool.post_shm_error(
+                                            wl_shm::Error::InvalidStride,
                                             "wl_shm buffer bounds or stride invalid",
                                         );
                                     }
@@ -970,9 +1013,11 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                     }
                                     let shared = Arc::new(pixels);
                                     state.commit_seq += 1;
+                                    state.overlay_buffer_seq += 1;
                                     if let Some(prev_frame) =
                                         state.latest_frame.replace(CommittedFrame {
                                             commit_seq: state.commit_seq,
+                                            overlay_buffer_seq: state.overlay_buffer_seq,
                                             width: buf_data.width,
                                             height: buf_data.height,
                                             bgra_pixels: shared,
@@ -998,14 +1043,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                                     }
                                 }
                                 Err(ShmCopyError::TruncatedSigbus) => {
-                                    resource.post_error(
-                                        wl_shm::Error::InvalidFd as u32,
+                                    buf_data.pool.post_shm_error(
+                                        wl_shm::Error::InvalidFd,
                                         "wl_shm backing file truncated during read (SIGBUS guarded)",
                                     );
                                 }
                                 Err(ShmCopyError::InvalidBounds) => {
-                                    resource.post_error(
-                                        wl_shm::Error::InvalidStride as u32,
+                                    buf_data.pool.post_shm_error(
+                                        wl_shm::Error::InvalidStride,
                                         "wl_shm buffer bounds or stride invalid",
                                     );
                                 }
@@ -1020,8 +1065,10 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                             let dmabuf = Arc::clone(dmabuf);
                             let rel = Arc::new(DeferredWlBufferRelease::new(buf));
                             state.commit_seq += 1;
+                            state.overlay_buffer_seq += 1;
                             if let Some(prev_frame) = state.latest_frame.replace(CommittedFrame {
                                 commit_seq: state.commit_seq,
+                                overlay_buffer_seq: state.overlay_buffer_seq,
                                 width: dmabuf.width,
                                 height: dmabuf.height,
                                 bgra_pixels: Arc::new(Vec::new()),
@@ -1046,6 +1093,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceUserData> for CompositorState {
                         Some(WaylandBufferData::Invalid) | None => {}
                     }
                 } else if let Some(existing) = state.latest_frame.as_mut() {
+                    // 纯玻璃动画提交（未 attach 新 wl_buffer）：仅递增 commit_seq，保持 overlay_buffer_seq 不变，
+                    // 避免前景 DMA-BUF / SHM 纹理缓存失效与重复导入！
                     state.commit_seq += 1;
                     existing.commit_seq = state.commit_seq;
                     existing.overlay_damage = buf_damage;
@@ -1100,7 +1149,7 @@ impl Dispatch<wl_shm::WlShm, ()> for CompositorState {
                 );
                 return;
             }
-            match ShmPoolData::new(fd, size as usize) {
+            match ShmPoolData::new_with_shm(fd, size as usize, Some(resource.clone())) {
                 Ok(pool) => {
                     data_init.init(id, Arc::new(pool));
                 }
@@ -1906,5 +1955,28 @@ mod tests {
         let mut out = Vec::new();
         gs.collect_instances(0.0, 0.0, 1.0, &mut out);
         assert_eq!(out.len(), smithay_liquid_glass::MAX_PENDING_GLASS_PANELS);
+    }
+
+    #[test]
+    fn sigbus_guard_scales_beyond_32_concurrent_threads() {
+        use std::sync::Barrier;
+
+        let n_threads = 48usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let data = vec![(tid as u8).wrapping_add(1); 4096];
+                let res = with_sigbus_guard(data.as_ptr(), data.len(), || {
+                    b.wait();
+                    data.iter().map(|&x| x as usize).sum::<usize>()
+                });
+                assert_eq!(res, Ok(4096 * ((tid as u8).wrapping_add(1) as usize)));
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
     }
 }

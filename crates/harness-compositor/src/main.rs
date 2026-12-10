@@ -232,6 +232,14 @@ fn main() {
                 runtime_cfg.font_mode =
                     FontLoadMode::from_str_lossy(&args.next().expect("--font-mode"));
             }
+            "--sharp-bicubic" => {
+                let v = args.next().expect("--sharp-bicubic auto|on|off");
+                runtime_cfg.sharp_bicubic = match v.to_ascii_lowercase().as_str() {
+                    "0" | "false" | "off" => Some(false),
+                    "1" | "true" | "on" => Some(true),
+                    _ => None,
+                };
+            }
             "--spawn-client" => {
                 spawn_client_bin = Some(PathBuf::from(
                     args.next().expect("--spawn-client requires path to binary"),
@@ -399,7 +407,7 @@ fn main() {
                     underlay_slice,
                     frame.underlay_dmabuf.as_deref(),
                     &frame.underlay_damage,
-                    frame.commit_seq,
+                    frame.overlay_buffer_seq,
                     overlay_slice,
                     frame.overlay_dmabuf.as_deref(),
                     &frame.overlay_damage,
@@ -415,7 +423,7 @@ fn main() {
                     underlay_slice,
                     frame.underlay_dmabuf.as_deref(),
                     &frame.underlay_damage,
-                    frame.commit_seq,
+                    frame.overlay_buffer_seq,
                     overlay_slice,
                     frame.overlay_dmabuf.as_deref(),
                     &frame.overlay_damage,

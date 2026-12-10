@@ -503,6 +503,30 @@ unsafe fn export_bgra_with_handle_type(
         return Err(DmaBufImportError::Vk(err));
     }
 
+    // 写入映射显存前严格校验 SubresourceLayout 步长与内存总边界，避免驱动异常布局导致越界写
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or(DmaBufImportError::InvalidBuffer(width, height))?;
+    let pitch = usize::try_from(layout.row_pitch)
+        .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
+    let base_off = usize::try_from(layout.offset)
+        .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
+    let mem_size = usize::try_from(mem_reqs.size)
+        .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
+    let layout_end = (height as usize)
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(pitch))
+        .and_then(|v| base_off.checked_add(v))
+        .and_then(|v| v.checked_add(row_bytes));
+    if pitch < row_bytes || layout_end.is_none_or(|end| end > mem_size) {
+        device.free_memory(memory, None);
+        device.destroy_image(image, None);
+        return Err(DmaBufImportError::InvalidStride {
+            stride: layout.row_pitch.min(u32::MAX as u64) as u32,
+            min_stride: row_bytes.min(u32::MAX as usize) as u32,
+        });
+    }
+
     // 按硬件真实 row_pitch 写入 BGRA8 像素数据
     let ptr = match device.map_memory(memory, 0, mem_reqs.size, vk::MemoryMapFlags::empty()) {
         Ok(p) => p as *mut u8,
@@ -512,9 +536,6 @@ unsafe fn export_bgra_with_handle_type(
             return Err(DmaBufImportError::Vk(err));
         }
     };
-    let row_bytes = (width as usize) * 4;
-    let pitch = layout.row_pitch as usize;
-    let base_off = layout.offset as usize;
     for y in 0..height as usize {
         let src_off = y * row_bytes;
         let dst_off = base_off + y * pitch;

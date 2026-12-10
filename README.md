@@ -123,6 +123,7 @@ Built on a **memory-for-fluidity** design targeting zero cold-start jank and 120
 | `--cache-dir` | `<path>` | Custom pipeline cache directory (auto-falls back to `/tmp` on RO FS) |
 | `--text-cache-mb` | `4..256` (auto 24–64 MB) | Override client 1B/px alpha-mask text LRU memory budget |
 | `--font-mode` | `fast` (default) \| `system` | Direct local font fast loader vs full system fontdb fallback |
+| `--sharp-bicubic` | `auto` (default) \| `on` \| `off` | 5-tap Catmull-Rom lens sharpening vs low-power 1-tap bilinear (auto-off on ARM TBDR / Live) |
 | `--bench-gpu` / `--bench-png` | `<iters>` / `<out.png>` | Run GPU 5-pass Full / Partial-Damage / Static-BG microbenchmark |
 | `--bench-damage-sweep` | `<iters>` (e.g. `8`) | Stress-test `1% / 5.8% / 25% / 50% / 65% / 75% / 100%` GPU damage & `MaxDiff` |
 | `--verify-sweep-anim` | `<frames> <out_dir>` | Live Wayland continuous Sweep verification (`Retained ON vs OFF MaxDiff == 0`) |
@@ -159,6 +160,7 @@ All runtime controls can also be configured system-wide (e.g. Live ISO boot scri
 - `LIQUID_GLASS_PREWARM_GLYPHS=1|0`
 - `LIQUID_GLASS_FONT_MODE=fast|system`
 - `LIQUID_GLASS_FONT_DIR=/path/to/fonts`
+- `LIQUID_GLASS_SHARP_BICUBIC=auto|1|0`
 
 ### Cross-Architecture Verification (`x86_64` & `aarch64`)
 ```bash

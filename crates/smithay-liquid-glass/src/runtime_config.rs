@@ -271,6 +271,8 @@ pub struct GlassRuntimeConfig {
     pub dmabuf_mode: DmaBufMode,
     /// 启用保留静态图层缓存（静态底图与动态交互层分离）
     pub retained_layer_cache: bool,
+    /// 清澈透镜 5-tap Catmull-Rom 锐化采样开关（`None` = 自动：桌面/均衡/软件默认开启，ARM TBDR 核显与 Live 低功耗档回退单次双线性以省带宽）
+    pub sharp_bicubic: Option<bool>,
 }
 
 impl Default for GlassRuntimeConfig {
@@ -289,6 +291,7 @@ impl Default for GlassRuntimeConfig {
             font_mode: FontLoadMode::SfProFast,
             dmabuf_mode: DmaBufMode::Auto,
             retained_layer_cache: true,
+            sharp_bicubic: None,
         }
     }
 }
@@ -343,6 +346,13 @@ impl GlassRuntimeConfig {
         }
         if let Ok(v) = std::env::var("LIQUID_GLASS_RETAINED_CACHE") {
             cfg.retained_layer_cache = !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        }
+        if let Ok(v) = std::env::var("LIQUID_GLASS_SHARP_BICUBIC") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" => cfg.sharp_bicubic = Some(false),
+                "1" | "true" | "on" => cfg.sharp_bicubic = Some(true),
+                _ => cfg.sharp_bicubic = None,
+            }
         }
         cfg
     }
@@ -428,6 +438,10 @@ impl GlassRuntimeConfig {
             .unwrap_or(default_threshold)
             .clamp(0.0, 1.05);
 
+        let use_sharp_bicubic = self.sharp_bicubic.unwrap_or_else(|| {
+            !hw.is_arm_tbdr && effective_profile != PerformanceProfile::Live
+        });
+
         ResolvedRuntimeConfig {
             effective_profile,
             frames_in_flight,
@@ -442,6 +456,7 @@ impl GlassRuntimeConfig {
             use_dmabuf,
             retained_layer_cache: self.retained_layer_cache,
             prefer_tbdr_dont_care: hw.is_arm_tbdr,
+            use_sharp_bicubic,
         }
     }
 }
@@ -462,6 +477,7 @@ pub struct ResolvedRuntimeConfig {
     pub use_dmabuf: bool,
     pub retained_layer_cache: bool,
     pub prefer_tbdr_dont_care: bool,
+    pub use_sharp_bicubic: bool,
 }
 
 fn default_persistent_cache_dir() -> PathBuf {

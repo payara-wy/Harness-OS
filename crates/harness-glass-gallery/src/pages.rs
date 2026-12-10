@@ -119,7 +119,7 @@ fn draw_header(frame: &mut GlassFrameBuilder, cfg: &GalleryConfig) {
     );
     frame.painter.draw_text_left(
         frame.overlay,
-        "1:1 Parity · SF Pro Text/Display · z_glass_shell_v1 v3 · 256B std430 SDF Metaballs · 13-Tap Compute Mip · Dual Surface",
+        "Wayland v3 (z_glass_shell_v1) · Vulkan 1.3 · 256B std430 SDF Metaballs · 13-Tap Compute Mip · Dual Surface",
         36.0,
         43.0,
         810.0,

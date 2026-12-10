@@ -37,7 +37,7 @@ struct PushConstants {
     instance_offset: u32,
     light_mix: f32,
     mip_lod_bias: f32,
-    _pad: f32,
+    sharp_bicubic: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<PushConstants>() == 32);
@@ -47,6 +47,7 @@ pub struct LiquidGlassRenderer {
     device: ash::Device,
     max_instances: usize,
     mip_lod_bias: f32,
+    sharp_bicubic: bool,
     ssbo_buffer: vk::Buffer,
     ssbo_memory: vk::DeviceMemory,
     ssbo_ptr: *mut GlassInstance,
@@ -276,6 +277,7 @@ impl LiquidGlassRenderer {
             device,
             max_instances: config.max_instances,
             mip_lod_bias: 0.0,
+            sharp_bicubic: true,
             ssbo_buffer,
             ssbo_memory,
             ssbo_ptr,
@@ -292,6 +294,11 @@ impl LiquidGlassRenderer {
     /// 配置 Backdrop Mip LOD 偏移（`MipScale::Full` = `0.0`，`MipScale::Half` = `-1.0` 以保持物理模糊半径 100% 一致）
     pub fn set_mip_lod_bias(&mut self, bias: f32) {
         self.mip_lod_bias = bias;
+    }
+
+    /// 切换清澈透镜 5-tap Catmull-Rom 锐化采样（`true` = 锐利双三次，`false` = 低功耗/ARM 单次双线性）
+    pub fn set_sharp_bicubic(&mut self, enabled: bool) {
+        self.sharp_bicubic = enabled;
     }
 
     /// 当输出分辨率变化并重建 `BackdropMipPyramid` 后调用，重新绑定纹理描述符（无需重建管线）。
@@ -424,7 +431,7 @@ impl LiquidGlassRenderer {
             instance_offset,
             light_mix,
             mip_lod_bias: self.mip_lod_bias,
-            _pad: 0.0,
+            sharp_bicubic: if self.sharp_bicubic { 1.0 } else { 0.0 },
         };
         self.device.cmd_push_constants(
             cmd,

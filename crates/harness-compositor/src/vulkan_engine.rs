@@ -1254,6 +1254,7 @@ impl VulkanGlassEngine {
         )
         .expect("LiquidGlassRenderer");
         glass_renderer.set_mip_lod_bias(mip_lod_bias);
+        glass_renderer.set_sharp_bicubic(resolved_cfg.use_sharp_bicubic);
 
         // Pass 1 不透明 VRAM 背景直绘管线：配合 Dynamic Rendering LOAD_OP_DONT_CARE，
         // 静态背景帧 0 字节经 PCIe 复制，ARM TBDR 零 Tile-DRAM 加载开销！
@@ -1669,6 +1670,10 @@ impl VulkanGlassEngine {
             slot_idx,
             target_image,
             target_view,
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
             final_layout,
             glass_instances,
             underlay_seq,
@@ -1684,10 +1689,10 @@ impl VulkanGlassEngine {
         )
     }
 
-    /// 完整多帧并发合成录制（同时打通 `underlay_dmabuf` 与 `overlay_dmabuf` 零拷贝 GPU 管线）。
+    /// 完整多帧并发合成录制（同时打通 `underlay_dmabuf` 与 `overlay_dmabuf` 零拷贝 GPU 管线，并按 `target_extent` 严格限制渲染与拷贝范围）。
     ///
     /// # Safety
-    /// 同 [`Self::record_composite_to_target_slot`]。
+    /// 同 [`Self::record_composite_to_target_slot`]；`target_extent` 必须不超过 `target_image` 的实际尺寸。
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn record_composite_to_target_slot_full(
         &mut self,
@@ -1695,6 +1700,7 @@ impl VulkanGlassEngine {
         slot_idx: usize,
         target_image: vk::Image,
         target_view: vk::ImageView,
+        target_extent: vk::Extent2D,
         final_layout: vk::ImageLayout,
         glass_instances: &[GlassInstance],
         underlay_seq: u64,
@@ -2057,11 +2063,18 @@ impl VulkanGlassEngine {
         }
 
         // 硬件自适配 Pass 1 背景呈现：
-        // - 真实 GPU / ARM TBDR (Mali/Adreno/Apple Silicon) 或非 B8G8R8A8_UNORM Swapchain：
-        //   Dynamic Rendering `LOAD_OP_DONT_CARE` + 不透明纹理直绘（自动完成格式/色彩空间转换且节省 Tile 加载带宽）。
-        // - 软渲 / VM 且目标格式同为 B8G8R8A8_UNORM：设备内存 `vkCmdCopyImage` SIMD 块拷贝，省 ~15ms/帧！
-        let use_transfer_copy =
-            self.hw_caps.is_software_or_vm && self.color_format == vk::Format::B8G8R8A8_UNORM;
+        // - 真实 GPU / ARM TBDR (Mali/Adreno/Apple Silicon)、非 B8G8R8A8_UNORM Swapchain 或 Swapchain 尺寸与引擎尺寸不一致时：
+        //   Dynamic Rendering `LOAD_OP_DONT_CARE` + 自适应视口纹理直绘（自动完成格式转换与缩放，绝不触发越界拷贝/渲染！）。
+        // - 软渲 / VM 且目标格式与尺寸严格匹配：设备内存 `vkCmdCopyImage` SIMD 块拷贝，省 ~15ms/帧！
+        let safe_extent = vk::Extent2D {
+            width: target_extent.width.max(1),
+            height: target_extent.height.max(1),
+        };
+        let exact_extent_match =
+            safe_extent.width == self.width && safe_extent.height == self.height;
+        let use_transfer_copy = self.hw_caps.is_software_or_vm
+            && self.color_format == vk::Format::B8G8R8A8_UNORM
+            && exact_extent_match;
         let color_load_op = if use_transfer_copy {
             let pre_copy = [
                 vk::ImageMemoryBarrier::default()
@@ -2205,10 +2218,7 @@ impl VulkanGlassEngine {
         let render_info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: self.width,
-                    height: self.height,
-                },
+                extent: safe_extent,
             })
             .layer_count(1)
             .color_attachments(&attachment);
@@ -2220,8 +2230,8 @@ impl VulkanGlassEngine {
             &[vk::Viewport {
                 x: 0.0,
                 y: 0.0,
-                width: self.width as f32,
-                height: self.height as f32,
+                width: safe_extent.width as f32,
+                height: safe_extent.height as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
             }],
@@ -2231,10 +2241,7 @@ impl VulkanGlassEngine {
             0,
             &[vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: self.width,
-                    height: self.height,
-                },
+                extent: safe_extent,
             }],
         );
 
@@ -2582,6 +2589,10 @@ impl VulkanGlassEngine {
             0,
             self.offscreen_image,
             self.offscreen_view,
+            vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
             final_layout,
             glass_instances,
             underlay_seq,

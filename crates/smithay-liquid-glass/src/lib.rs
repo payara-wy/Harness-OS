@@ -161,13 +161,14 @@ mod tests {
         assert_eq!(r_dgpu.frames_in_flight, 3);
         assert!(!r_dgpu.use_half_mip);
         assert!(r_dgpu.use_dmabuf);
+        assert!(r_dgpu.use_sharp_bicubic);
         assert_eq!(r_dgpu.text_cache_mb, 64);
         assert!((r_dgpu.partial_damage_threshold - DEFAULT_GPU_FULL_MIP_DAMAGE_THRESHOLD).abs() < 1e-6);
         let r_dgpu_4k = cfg.resolve(&dgpu, ext_4k);
         assert!(r_dgpu_4k.use_half_mip);
         assert!((r_dgpu_4k.partial_damage_threshold - DEFAULT_GPU_PARTIAL_DAMAGE_THRESHOLD).abs() < 1e-6);
 
-        // 2. ARM64 TBDR (Mali / Apple Silicon) -> Balanced, 2 frames, Half Mip & TBDR DONT_CARE enabled
+        // 2. ARM64 TBDR (Mali / Apple Silicon) -> Balanced, 2 frames, Half Mip, TBDR DONT_CARE, bilinear fast path
         let arm = HardwareCapabilities {
             arch: "aarch64",
             device_name: "Mali-G610".into(),
@@ -186,6 +187,7 @@ mod tests {
         assert_eq!(r_arm.frames_in_flight, 2);
         assert!(r_arm.use_half_mip);
         assert!(r_arm.prefer_tbdr_dont_care);
+        assert!(!r_arm.use_sharp_bicubic);
         assert!((r_arm.partial_damage_threshold - DEFAULT_GPU_PARTIAL_DAMAGE_THRESHOLD).abs() < 1e-6);
         assert!(arm.pipeline_cache_filename().starts_with("lg_aarch64_13b5_"));
 
@@ -207,10 +209,11 @@ mod tests {
         assert_eq!(r_vm.effective_profile, PerformanceProfile::Software);
         assert!(r_vm.use_half_mip);
         assert!(!r_vm.use_dmabuf);
+        assert!(r_vm.use_sharp_bicubic);
         assert_eq!(r_vm.text_cache_mb, 48);
         assert!((r_vm.partial_damage_threshold - DEFAULT_GPU_PARTIAL_DAMAGE_THRESHOLD).abs() < 1e-6);
 
-        // 4. Read-only Live ISO -> Live profile with safe tmpfs cache fallback & 24MB RAM cap
+        // 4. Read-only Live ISO -> Live profile with safe tmpfs cache fallback, 24MB RAM cap & low-power bilinear
         let live = HardwareCapabilities {
             is_live_readonly_home: true,
             ..dgpu
@@ -218,6 +221,7 @@ mod tests {
         let r_live = cfg.resolve(&live, ext_1080);
         assert_eq!(r_live.effective_profile, PerformanceProfile::Live);
         assert_eq!(r_live.text_cache_mb, 24);
+        assert!(!r_live.use_sharp_bicubic);
     }
 
     #[test]

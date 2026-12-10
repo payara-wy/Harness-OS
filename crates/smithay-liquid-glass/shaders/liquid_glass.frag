@@ -28,7 +28,7 @@ layout(push_constant) uniform PushConstants {
     uint uInstanceOffset;
     float uLightMix;
     float uMipLodBias;
-    float uPad;
+    float uSharpBicubic;
 } pc;
 
 layout(location = 0) in vec2 vLocalPos;
@@ -108,7 +108,7 @@ vec2 pxToUv(vec2 px) {
 
 // 5-tap 优化 Catmull-Rom 双三次锐利采样（全分辨率 uBackdropSharp）：
 // - 像素中心对齐时（f=0）100% 位等价直采；
-// - 凸透镜放大（Tabs/Slider/Switch）与弧缘折射（Badge/DateReel/Checkbox）时通过负瓣抵消双线性糊化，保持 SF Pro 笔画锐利！
+// - 凸透镜放大（Tabs/Slider/Switch）与弧缘折射（Badge/DateReel/Checkbox）时通过负瓣抵消双线性糊化，保持清晰笔画！
 vec3 sampleSharpBicubic(vec2 uv) {
     vec2 texSize = vec2(textureSize(uBackdropSharp, 0));
     vec2 invTexSize = 1.0 / texSize;
@@ -144,9 +144,27 @@ vec3 sampleSharpBicubic(vec2 uv) {
     return clamp(c / max(wSum, 1e-5), 0.0, 1.0);
 }
 
-// 统一背景采样：rawLod <= 0.02 时始终经全分辨率 uBackdropSharp 双三次锐利直采（Full-Mip 与 Half-Mip 均生效），
-// 0.02 < rawLod < 1.0 平滑过渡至 Mip 金字塔，rawLod >= 1.0 沿用 13-Tap Mip 金字塔，兼顾极致清晰度与 4× Compute Mip 加速！
+// 单次双线性快速采样（用于低功耗/ARM 核显档位 uSharpBicubic < 0.5，以及外缘 RGB 色散 3-tap 降带宽路径）
+vec3 sampleBackdropFast(vec2 uv, float rawLod) {
+    float clamped = max(rawLod, 0.0);
+    if (clamped <= 0.02) {
+        return texture(uBackdropSharp, uv).rgb;
+    }
+    if (pc.uMipLodBias < -0.5) {
+        if (clamped < 1.0) {
+            return mix(texture(uBackdropSharp, uv).rgb, textureLod(uBackdropMip, uv, 0.0).rgb, clamped);
+        }
+        return textureLod(uBackdropMip, uv, clamped - 1.0).rgb;
+    }
+    return textureLod(uBackdropMip, uv, clamped).rgb;
+}
+
+// 统一背景采样：由 PushConstant uSharpBicubic 动态控制 5-tap Catmull-Rom 锐化 vs 1-tap 硬件双线性；
+// rawLod >= 1.0 沿用 13-Tap Mip 金字塔，兼顾极致清晰度与 ARM/低功耗带宽上限！
 vec3 sampleBackdrop(vec2 uv, float rawLod) {
+    if (pc.uSharpBicubic < 0.5) {
+        return sampleBackdropFast(uv, rawLod);
+    }
     float clamped = max(rawLod, 0.0);
     if (clamped <= 0.02) {
         return sampleSharpBicubic(uv);
@@ -264,9 +282,10 @@ void main() {
 
         vec3 bg;
         if (split > 0.002 && edge > 0.01) {
-            float rCh = sampleBackdrop(pxToUv(magPos + bend * (1.0 + split)), rawLod).r;
-            float gCh = sampleBackdrop(pxToUv(magPos + bend), rawLod).g;
-            float bCh = sampleBackdrop(pxToUv(magPos + bend * (1.0 - split)), rawLod).b;
+            // 外缘色散带使用 3×1-tap 快速采样（代替 3×5-tap=15-tap），透镜中心文字区仍享 5-tap Catmull-Rom 锐化！
+            float rCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 + split)), rawLod).r;
+            float gCh = sampleBackdropFast(pxToUv(magPos + bend), rawLod).g;
+            float bCh = sampleBackdropFast(pxToUv(magPos + bend * (1.0 - split)), rawLod).b;
             bg = vec3(rCh, gCh, bCh);
         } else {
             bg = sampleBackdrop(pxToUv(magPos + bend), rawLod);
@@ -280,10 +299,10 @@ void main() {
 
         glass = mix(bg, inst.tint.rgb, inst.tint.a);
     } else {
-        // 3B. Tinted 彩色实体透光玻璃：中心饱和玻璃色，边缘微透薄
-        vec2 bend = -dir * inst.params.z * 0.5 * pow(edge, 1.6);
+        // 3B. Tinted 彩色实体透光玻璃：使用逻辑坐标 centerPx + vLocalPos，兼容 Swapchain 缩放与视口重映射
+        vec2 bend = -dir * min(inst.params.z * 0.5, shortSide * 0.25) * pow(edge, 1.5);
         float tintedRawLod = max(inst.params.y, 1.4);
-        vec3 bg = sampleBackdrop(pxToUv(gl_FragCoord.xy + bend), tintedRawLod);
+        vec3 bg = sampleBackdropFast(pxToUv((centerPx + vLocalPos) + bend), tintedRawLod);
         glass = mix(bg, inst.tint.rgb, 1.0 - edge * 0.22);
         float top = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * 0.18 + 0.02;
         glass *= dim3(1.0 - vec3(1.0, 1.0, 0.72) * top);

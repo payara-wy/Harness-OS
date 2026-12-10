@@ -27,7 +27,7 @@ layout(push_constant) uniform PushConstants {
     uint uInstanceOffset;
     float uLightMix;
     float uMipLodBias;
-    float uPad;
+    float uSharpBicubic;
 } pc;
 
 layout(location = 0) out vec2 vLocalPos;

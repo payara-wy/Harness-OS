@@ -319,6 +319,27 @@ pub fn run_real_dmabuf_interop_test(
             conn.flush().map_err(|e| format!("flush dmabuf commit: {e}"))?;
             // 等待合成器接收并处理 commit
             eq.roundtrip(&mut app).map_err(|e| format!("roundtrip 3: {e}"))?;
+
+            // 第二次提交：纯玻璃面板动画帧（未 attach 新 wl_buffer），验证 commit_seq 递增但 overlay_buffer_seq 保持不变！
+            glass.clear_panels();
+            glass.add_panel(
+                (width as f64 - pw) * 0.5 + 8.0,
+                (height as f64 - ph) * 0.5,
+                pw,
+                ph,
+                28.0,
+                panel_style.blur_lod as f64,
+                panel_style.refraction_px as f64,
+                panel_style.rim_width_px as f64,
+                harness_glass_protocol::pack_rgba8(panel_style.tint),
+                panel_style.saturation as f64,
+                panel_style.luminance_roll_off as f64,
+                panel_style.shadow_bleed_px as f64,
+                panel_style.shadow_alpha as f64,
+            );
+            surface.commit();
+            conn.flush().map_err(|e| format!("flush glass anim commit: {e}"))?;
+            eq.roundtrip(&mut app).map_err(|e| format!("roundtrip 4: {e}"))?;
             Ok(())
         };
         if let Err(err) = run() {
@@ -326,9 +347,9 @@ pub fn run_real_dmabuf_interop_test(
         }
     });
 
-    // 合成器主线程轮询真实 Wayland Socket 直至收到 DMA-BUF 帧
+    // 合成器主线程轮询真实 Wayland Socket 直至收到第 2 次纯玻璃动画 commit（commit_seq >= 2）
     let deadline = Instant::now() + Duration::from_secs(5);
-    while server.state.latest_frame.is_none() && Instant::now() < deadline {
+    while server.state.commit_seq < 2 && Instant::now() < deadline {
         server
             .poll_once()
             .map_err(|e| format!("poll_once during dmabuf interop: {e}"))?;
@@ -338,7 +359,7 @@ pub fn run_real_dmabuf_interop_test(
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    // 再泵一次以完成客户端 roundtrip 3
+    // 再泵一次以完成客户端 roundtrip 4
     let _ = server.poll_once();
     let _ = client_handle.join();
     if let Some(err) = client_err.lock().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -350,6 +371,12 @@ pub fn run_real_dmabuf_interop_test(
         .latest_frame
         .clone()
         .ok_or("Compositor never received DMA-BUF CommittedFrame")?;
+    if frame.commit_seq < 2 || frame.overlay_buffer_seq != 1 {
+        return Err(format!(
+            "Expected commit_seq >= 2 and overlay_buffer_seq == 1 after pure glass-animation commit, got commit_seq={} overlay_buffer_seq={}",
+            frame.commit_seq, frame.overlay_buffer_seq
+        ));
+    }
     let server_received_dmabuf = frame.overlay_dmabuf.is_some();
     let server_shm_bytes = frame.bgra_pixels.len();
     if !server_received_dmabuf {
@@ -367,7 +394,7 @@ pub fn run_real_dmabuf_interop_test(
             frame.underlay_seq,
             None,
             &[],
-            frame.commit_seq,
+            frame.overlay_buffer_seq,
             None,
             frame.overlay_dmabuf.as_deref(),
             &frame.overlay_damage,

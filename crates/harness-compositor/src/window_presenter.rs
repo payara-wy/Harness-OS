@@ -398,6 +398,10 @@ impl InteractiveApp {
 
         let mut trigger_recreate = false;
         unsafe {
+            if slot_in_flight == vk::Fence::null() {
+                sc.needs_recreate = true;
+                return;
+            }
             if engine
                 .device
                 .wait_for_fences(&[slot_in_flight], true, u64::MAX)
@@ -433,16 +437,13 @@ impl InteractiveApp {
                     .device
                     .wait_for_fences(&[sc.images_in_flight[img_i]], true, u64::MAX);
             }
-            sc.images_in_flight[img_i] = slot_in_flight;
 
-            if engine.device.reset_fences(&[slot_in_flight]).is_err() {
-                return;
-            }
             if engine
                 .device
                 .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())
                 .is_err()
             {
+                sc.needs_recreate = true;
                 return;
             }
             if engine
@@ -454,17 +455,20 @@ impl InteractiveApp {
                 )
                 .is_err()
             {
+                sc.needs_recreate = true;
                 return;
             }
 
             let default_sweep = smithay_liquid_glass::SweepWaveParams::default();
+            let mut pending_releases: Vec<Arc<crate::wayland_server::DeferredWlBufferRelease>> =
+                Vec::with_capacity(2);
             let (
                 instances,
                 u_seq,
                 u_pixels,
                 u_dmabuf,
                 u_dmg,
-                seq,
+                o_buf_seq,
                 mut pixels,
                 o_dmg,
                 sweep,
@@ -472,14 +476,10 @@ impl InteractiveApp {
             ) = match &frame {
                 Some(f) => {
                     if let Some(rel) = &f.overlay_dmabuf_release {
-                        sc.frame_slots[slot_idx]
-                            .held_dmabuf_releases
-                            .push(Arc::clone(rel));
+                        pending_releases.push(Arc::clone(rel));
                     }
                     if let Some(rel) = &f.underlay_dmabuf_release {
-                        sc.frame_slots[slot_idx]
-                            .held_dmabuf_releases
-                            .push(Arc::clone(rel));
+                        pending_releases.push(Arc::clone(rel));
                     }
                     (
                         f.glass_instances.as_slice(),
@@ -487,7 +487,7 @@ impl InteractiveApp {
                         f.underlay_bgra.as_deref().map(|v| v.as_slice()),
                         f.underlay_dmabuf.as_deref(),
                         f.underlay_damage.as_slice(),
-                        f.commit_seq,
+                        f.overlay_buffer_seq,
                         if f.bgra_pixels.is_empty() {
                             None
                         } else {
@@ -512,8 +512,8 @@ impl InteractiveApp {
                 ),
             };
             if let Some(dmabuf) = o_dmabuf {
-                // 按 frame_slot 复用已导入的 DMA-BUF（同 seq 零重新导入，零 device_wait_idle 停顿！）
-                if engine.try_bind_overlay_dmabuf_slot(slot_cmd, slot_idx, dmabuf, seq) {
+                // 按独立 overlay_buffer_seq 复用已导入的 DMA-BUF（纯玻璃动画帧零重新导入，零 device_wait_idle 停顿！）
+                if engine.try_bind_overlay_dmabuf_slot(slot_cmd, slot_idx, dmabuf, o_buf_seq) {
                     pixels = None;
                 }
             }
@@ -528,13 +528,14 @@ impl InteractiveApp {
                 slot_idx,
                 sc.images[img_i],
                 sc.views[img_i],
+                sc.extent,
                 vk::ImageLayout::PRESENT_SRC_KHR,
                 instances,
                 u_seq,
                 u_pixels,
                 u_dmabuf,
                 u_dmg,
-                seq,
+                o_buf_seq,
                 pixels,
                 o_dmg,
                 sweep,
@@ -542,12 +543,22 @@ impl InteractiveApp {
                 light_mix,
             );
             if engine.device.end_command_buffer(slot_cmd).is_err() {
+                sc.needs_recreate = true;
+                return;
+            }
+
+            // 仅在 CommandBuffer 完整录制成功后、queue_submit 紧前重置 Fence，防止早退导致永久死锁！
+            if engine.device.reset_fences(&[slot_in_flight]).is_err() {
+                sc.needs_recreate = true;
                 return;
             }
 
             let wait_sems = [slot_img_avail];
+            let exact_extent_match =
+                sc.extent.width == engine.width && sc.extent.height == engine.height;
             let wait_stages = [if engine.hw_caps.is_software_or_vm
                 && engine.color_format == vk::Format::B8G8R8A8_UNORM
+                && exact_extent_match
             {
                 vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             } else {
@@ -565,8 +576,22 @@ impl InteractiveApp {
                 .queue_submit(engine.queue, &submit, slot_in_flight)
                 .is_err()
             {
+                // queue_submit 失败时 slot_in_flight 已处于 Unsignaled：立即销毁并重建 Signaled Fence，防止下次轮转死锁
+                engine.device.destroy_fence(slot_in_flight, None);
+                sc.frame_slots[slot_idx].in_flight = vk::Fence::null();
+                if let Ok(fresh_fence) = engine.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                ) {
+                    sc.frame_slots[slot_idx].in_flight = fresh_fence;
+                }
+                sc.needs_recreate = true;
                 return;
             }
+            sc.images_in_flight[img_i] = slot_in_flight;
+            sc.frame_slots[slot_idx]
+                .held_dmabuf_releases
+                .extend(pending_releases);
 
             let swapchains = [sc.swapchain];
             let indices = [img_idx];
@@ -750,7 +775,9 @@ impl Drop for InteractiveApp {
                 let _ = engine.device.device_wait_idle();
                 engine.device.destroy_command_pool(sc.cmd_pool, None);
                 for slot in sc.frame_slots {
-                    engine.device.destroy_fence(slot.in_flight, None);
+                    if slot.in_flight != vk::Fence::null() {
+                        engine.device.destroy_fence(slot.in_flight, None);
+                    }
                     engine.device.destroy_semaphore(slot.render_finished, None);
                     engine.device.destroy_semaphore(slot.image_available, None);
                 }
