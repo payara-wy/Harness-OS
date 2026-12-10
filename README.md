@@ -1,6 +1,6 @@
 # Liquid Glass Kit (Pure Wayland + Vulkan 1.3)
 
-A pure, high-performance **Wayland (`z_glass_shell_v1` v3) + Vulkan 1.3** native Rust Liquid Glass UI & Motion Kit — 1:1 feature, optics, and kinematics parity with all **21 components** from [`liquidglass.onemorethink.dev/docs`](https://liquidglass.onemorethink.dev/docs) (MIT reference `bilalgursen/liquid-glass` v3.2).
+A pure, high-performance **Wayland (`z_glass_shell_v1` v3) + Vulkan 1.3** native Rust Liquid Glass UI & Motion Kit featuring **21 physical optical glass components** and spring-driven kinematics.
 
 Zero browser engine, zero Electron, zero WebGL, zero OS/kernel scaffolding — **only the pure Wayland + Vulkan 1.3 Liquid Glass GUI Kit**.
 
@@ -26,7 +26,6 @@ Zero browser engine, zero Electron, zero WebGL, zero OS/kernel scaffolding — *
 .
 ├── Cargo.toml
 ├── scripts/dev-check.sh             # Strict clippy (-D warnings), tests, DRM/Vulkan readiness probe & E2E renders
-├── scripts/install-sf-pro.sh        # Personal-use installer for official Apple SF Pro fonts (supports SHA-256 verification)
 ├── docs/ARCHITECTURE.md             # Deep dive into Wayland v3 + Vulkan 1.3 5-pass pipeline
 └── crates/
     ├── smithay-liquid-glass/        # Vulkan 1.3 optical engine, 256B std430 SSBO & GLSL→SPIR-V shaders
@@ -38,9 +37,9 @@ Zero browser engine, zero Electron, zero WebGL, zero OS/kernel scaffolding — *
 
 ---
 
-## All 21 Components (1:1 Parity Matrix)
+## All 21 Components
 
-| # | Component | Key 1:1 Optics, Variants & Motion Physics |
+| # | Component | Key Optics, Variants & Motion Physics |
 |---|---|---|
 | 1 | `GlassButton` | Clear (`tint 0→1`), Tinted (auto luminance contrast ink), square `corner_radius`, `icon_position`, `pull` rubber-band, `GlassTempo` (`Default`/`Quick`), Neighbor Cohesion SDF bridge + press-light conduction |
 | 2 | `GlassActionButton` | 6-phase state machine (`Idle` → `Melting` → `Pending` → `Done` with landing swell + center light burst + self-drawing check → `Splitting`/`Idle` auto-reset, plus `Error` split retry droplet) |
@@ -99,7 +98,7 @@ cargo build --release --workspace
 Built on a **memory-for-fluidity** design targeting zero cold-start jank and 120Hz+ optical smoothness across **x86_64 & ARM64 (`aarch64`)**, **bare-metal GPUs**, **VMs / software Vulkan (`llvmpipe`/`lavapipe`)**, and **read-only Live ISO** environments:
 
 - **Adaptive Runtime Profiles (`GlassRuntimeConfig`)**: Auto-detects GPU class (discrete GPU, ARM TBDR Mali/Adreno/Apple/VideoCore, VM/software Vulkan) and read-only Live filesystems, selecting optimal `frames_in_flight` (`1..=3`), `MipScale` (`Full`/`Half`), `PresentMode` (`Mailbox`/`Fifo`), `VkPipelineCache` fallback (`$XDG_CACHE_HOME` → `/tmp` → in-memory), and `zwp_linux_dmabuf_v1` vs pooled `wl_shm`.
-- **Cold-Start Elimination**: Persistent `VkPipelineCache` keyed by `{arch}_{vendor}_{device}_{uuid}.vkcache`, direct SF Pro optical font loading (`~8 ms`), glyph prewarming, and zero-alloc 1B/px alpha-mask text LRU cache.
+- **Cold-Start Elimination**: Persistent `VkPipelineCache` keyed by `{arch}_{vendor}_{device}_{uuid}.vkcache`, direct local font loading (`~8 ms`), glyph prewarming, and zero-alloc 1B/px alpha-mask text LRU cache.
 - **Formal 3-Tier Render Resource Architecture & 6-Domain Precision Invalidation (`RetainedLayerCache` + `InvalidationTracker`)**:
   1. **Static Layer（静态层）**: Background, fixed panels, static decorations, fixed typography — rebuilt *only* when one of 6 independent monotonic version domains (`Geometry`, `Style`, `Content`, `Font`, `Scale`, `Background`) changes, eliminating hash collisions and stale cache reuse.
   2. **Dynamic Layer（动态层）**: Sweep waves, ripples, hover, press, scroll, and spring animations — incrementally restores only dirty rects from Static snapshot and maintains a `Static + Dynamic` base (`0.34–2.93 ms/frame`, 341–2,934 CPU FPS).
@@ -123,7 +122,7 @@ Built on a **memory-for-fluidity** design targeting zero cold-start jank and 120
 | `--pipeline-cache` | `on` (default) \| `off` | Enable/disable persistent `VkPipelineCache` |
 | `--cache-dir` | `<path>` | Custom pipeline cache directory (auto-falls back to `/tmp` on RO FS) |
 | `--text-cache-mb` | `4..256` (auto 24–64 MB) | Override client 1B/px alpha-mask text LRU memory budget |
-| `--font-mode` | `fast` (default) \| `system` | Direct SF Pro fast loader vs full system fontdb fallback |
+| `--font-mode` | `fast` (default) \| `system` | Direct local font fast loader vs full system fontdb fallback |
 | `--bench-gpu` / `--bench-png` | `<iters>` / `<out.png>` | Run GPU 5-pass Full / Partial-Damage / Static-BG microbenchmark |
 | `--bench-damage-sweep` | `<iters>` (e.g. `8`) | Stress-test `1% / 5.8% / 25% / 50% / 65% / 75% / 100%` GPU damage & `MaxDiff` |
 | `--verify-sweep-anim` | `<frames> <out_dir>` | Live Wayland continuous Sweep verification (`Retained ON vs OFF MaxDiff == 0`) |
@@ -159,7 +158,7 @@ All runtime controls can also be configured system-wide (e.g. Live ISO boot scri
 - `LIQUID_GLASS_TEXT_CACHE_MB=48`
 - `LIQUID_GLASS_PREWARM_GLYPHS=1|0`
 - `LIQUID_GLASS_FONT_MODE=fast|system`
-- `LIQUID_GLASS_FONT_DIR=/path/to/sf-pro`
+- `LIQUID_GLASS_FONT_DIR=/path/to/fonts`
 
 ### Cross-Architecture Verification (`x86_64` & `aarch64`)
 ```bash

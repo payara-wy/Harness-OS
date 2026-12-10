@@ -2,13 +2,13 @@
 
 ## 1. Overview
 
-This repository provides a standalone, pure-Rust **Wayland + Vulkan 1.3 Liquid Glass GUI Kit** implementing 1:1 optical, structural, and kinematic parity with all **21 UI components** from `liquidglass.onemorethink.dev/docs` (`bilalgursen/liquid-glass` v3.2).
+This repository provides a standalone, pure-Rust **Wayland + Vulkan 1.3 Liquid Glass GUI Kit** implementing **21 optical glass UI components** with analytical spring physics.
 
 ```text
 +-----------------------------------------------------------------------------+
 |  Native Rust Wayland Client (harness-glass-gallery / custom app)            |
 |  · harness-glass-kit: 21 components, analytical spring physics, tiny-skia   |
-|  · SF Pro Text/Display (cosmic-text fast loader + 1B/px alpha-mask LRU)     |
+|  · Typography: cosmic-text fast local font loader + 1B/px alpha-mask LRU    |
 |  · RetainedLayerCache: 3-tier Static/Dynamic/Transient + 6-domain versions  |
 |  · Dual wl_surface: Underlay (tracks/drums/marquees) + Overlay (text/icons) |
 |  · z_glass_shell_v1 v3: 256B std430 GlassInstance[] + Pass 5 Wave/Gather    |
@@ -51,7 +51,7 @@ This repository provides a standalone, pure-Rust **Wayland + Vulkan 1.3 Liquid G
 3. **`crates/harness-glass-kit`** — Pure Rust 21-component UI & Motion Kit:
    - `physics.rs`: Analytical closed-form damped harmonic oscillators (`HOVER_X`, `HOVER_Y`, `PRESS_SPRING`, `TRAVEL_SPRING`, `POP_SPRING`, `POP_SPRING_QUICK`, `TILES_SPRING_*`), `GlassTempo` (`Default`/`Quick`), `rubber_band_pull`, `velocity_stretch`, `pressed_lens_style`, `accordion_ease`, `input_shake_x`, `date_reel_overdrag`, and `GlassGather`.
    - `theme.rs`: Light & Dark palettes, luminance-based `contrast_ink_for_rgb`, layout enums (`Orientation`, `IconPosition`, `LabelSide`, `PopupOver`, `PopupFrom`, `PopupSide`, `ControlSize`), and `GlassFrameBuilder`.
-   - `canvas.rs`: `tiny-skia` + `cosmic-text` direct SF Pro Text/Display optical loader, glyph prewarming, zero-alloc 1B/px alpha-mask text LRU cache, and 40+ crisp vector icons (including animated self-drawing checkmark).
+   - `canvas.rs`: `tiny-skia` + `cosmic-text` fast local font loader, glyph prewarming, zero-alloc 1B/px alpha-mask text LRU cache, and 40+ crisp vector icons (including animated self-drawing checkmark).
    - `retained_cache.rs`: Formal 3-tier `RetainedLayerCache` (`RenderLayerKind::{Static, Dynamic, Transient}`) + `InvalidationTracker` (`Geometry`, `Style`, `Content`, `Font`, `Scale`, `Background`, `Dynamic`, `Transient`) with calibrated `65%` partial-copy switching threshold and fixed-point rect merging.
    - `protocol_emit.rs`: `emit_glass_frame` + `DmaBufClientCapabilities` negotiation helper.
    - `components/{buttons,controls,overlays,inputs,surfaces}.rs`: All 21 components.
