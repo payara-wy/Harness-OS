@@ -105,12 +105,74 @@ impl LiquidGlassRenderer {
         frag_spv: &[u32],
         pipeline_cache: vk::PipelineCache,
     ) -> Result<Self, GlassRendererError> {
+        struct InitCleanup<'a> {
+            device: &'a ash::Device,
+            ssbo_buffer: Option<vk::Buffer>,
+            ssbo_memory: Option<vk::DeviceMemory>,
+            ssbo_mapped: bool,
+            descriptor_set_layout: Option<vk::DescriptorSetLayout>,
+            descriptor_pool: Option<vk::DescriptorPool>,
+            pipeline_layout: Option<vk::PipelineLayout>,
+            vert_module: Option<vk::ShaderModule>,
+            frag_module: Option<vk::ShaderModule>,
+            pipeline: Option<vk::Pipeline>,
+        }
+        impl Drop for InitCleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(p) = self.pipeline {
+                        self.device.destroy_pipeline(p, None);
+                    }
+                    if let Some(pl) = self.pipeline_layout {
+                        self.device.destroy_pipeline_layout(pl, None);
+                    }
+                    if let Some(vm) = self.vert_module {
+                        self.device.destroy_shader_module(vm, None);
+                    }
+                    if let Some(fm) = self.frag_module {
+                        self.device.destroy_shader_module(fm, None);
+                    }
+                    if let Some(dp) = self.descriptor_pool {
+                        self.device.destroy_descriptor_pool(dp, None);
+                    }
+                    if let Some(dsl) = self.descriptor_set_layout {
+                        self.device.destroy_descriptor_set_layout(dsl, None);
+                    }
+                    if self.ssbo_mapped {
+                        if let Some(mem) = self.ssbo_memory {
+                            self.device.unmap_memory(mem);
+                        }
+                    }
+                    if let Some(buf) = self.ssbo_buffer {
+                        self.device.destroy_buffer(buf, None);
+                    }
+                    if let Some(mem) = self.ssbo_memory {
+                        self.device.free_memory(mem, None);
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = InitCleanup {
+            device: &device,
+            ssbo_buffer: None,
+            ssbo_memory: None,
+            ssbo_mapped: false,
+            descriptor_set_layout: None,
+            descriptor_pool: None,
+            pipeline_layout: None,
+            vert_module: None,
+            frag_module: None,
+            pipeline: None,
+        };
+
         let ssbo_size = (config.max_instances * std::mem::size_of::<GlassInstance>()) as vk::DeviceSize;
         let buf_info = vk::BufferCreateInfo::default()
             .size(ssbo_size)
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let ssbo_buffer = device.create_buffer(&buf_info, None)?;
+        cleanup.ssbo_buffer = Some(ssbo_buffer);
 
         let mem_reqs = device.get_buffer_memory_requirements(ssbo_buffer);
         let mem_props = instance.get_physical_device_memory_properties(physical_device);
@@ -125,10 +187,12 @@ impl LiquidGlassRenderer {
             .allocation_size(mem_reqs.size)
             .memory_type_index(mem_type);
         let ssbo_memory = device.allocate_memory(&alloc_info, None)?;
+        cleanup.ssbo_memory = Some(ssbo_memory);
         device.bind_buffer_memory(ssbo_buffer, ssbo_memory, 0)?;
 
         let ssbo_ptr = device.map_memory(ssbo_memory, 0, ssbo_size, vk::MemoryMapFlags::empty())?
             as *mut GlassInstance;
+        cleanup.ssbo_mapped = true;
 
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -149,6 +213,7 @@ impl LiquidGlassRenderer {
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let descriptor_set_layout = device.create_descriptor_set_layout(&dsl_info, None)?;
+        cleanup.descriptor_set_layout = Some(descriptor_set_layout);
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -164,6 +229,7 @@ impl LiquidGlassRenderer {
             .pool_sizes(&pool_sizes)
             .max_sets(1);
         let descriptor_pool = device.create_descriptor_pool(&pool_info, None)?;
+        cleanup.descriptor_pool = Some(descriptor_pool);
 
         let alloc_set = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
@@ -205,11 +271,14 @@ impl LiquidGlassRenderer {
             .set_layouts(std::slice::from_ref(&descriptor_set_layout))
             .push_constant_ranges(&push_range);
         let pipeline_layout = device.create_pipeline_layout(&pl_info, None)?;
+        cleanup.pipeline_layout = Some(pipeline_layout);
 
         let vert_module =
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vert_spv), None)?;
+        cleanup.vert_module = Some(vert_module);
         let frag_module =
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(frag_spv), None)?;
+        cleanup.frag_module = Some(frag_module);
 
         let entry = c"main";
         let stages = [
@@ -272,6 +341,9 @@ impl LiquidGlassRenderer {
         let pipeline = device
             .create_graphics_pipelines(pipeline_cache, &[gp_info], None)
             .map_err(|(_, e)| e)?[0];
+        cleanup.pipeline = Some(pipeline);
+
+        std::mem::forget(cleanup);
 
         Ok(Self {
             device,

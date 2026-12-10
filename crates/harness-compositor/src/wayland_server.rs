@@ -1784,9 +1784,20 @@ impl WaylandCompositorServer {
         advertise_dmabuf: bool,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(runtime_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if runtime_dir != Path::new("/tmp") && runtime_dir != Path::new("/var/tmp") {
+                let _ = std::fs::set_permissions(
+                    runtime_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+        }
         let socket_path = runtime_dir.join(socket_name);
+        let lock_path = runtime_dir.join(format!("{socket_name}.lock"));
         let _ = std::fs::remove_file(&socket_path);
-        let _ = std::fs::remove_file(runtime_dir.join(format!("{socket_name}.lock")));
+        let _ = std::fs::remove_file(&lock_path);
 
         let display: Display<CompositorState> =
             Display::new().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1803,6 +1814,15 @@ impl WaylandCompositorServer {
 
         let socket = ListeningSocket::bind_absolute(socket_path.clone())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+            if lock_path.exists() {
+                let _ =
+                    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
 
         Ok(Self {
             display,
@@ -1978,5 +1998,32 @@ mod tests {
         for h in handles {
             h.join().expect("thread panicked");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wayland_socket_and_runtime_dir_enforce_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "lg-wl-perm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let server = WaylandCompositorServer::start(&dir, "wayland-perm-0", 320, 200)
+            .expect("start wayland server");
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = std::fs::metadata(&server.socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime_dir must be owner-only 0700");
+        assert_eq!(sock_mode, 0o600, "wayland socket must be owner-only 0600");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,10 @@
 mod pages;
 
 use std::os::unix::io::AsFd;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use harness_glass_kit::{
     copy_pixmap_subrect, emit_glass_frame, DmaBufClientCapabilities, GlassFrameBuilder,
@@ -32,13 +36,27 @@ use crate::pages::{
     render_gallery_page_transient, GalleryConfig, GalleryPage, TransientOverlayState,
 };
 
+const MAX_PENDING_SLOT_DAMAGE: usize = 16;
+
+/// 每个 `wl_buffer` 专属的释放信号标志：
+/// 即使窗口重建销毁旧 `DoubleShmPool`，旧缓冲延迟到达的 `wl_buffer.release` 也仅更新旧标志，绝不误改新槽位状态。
+struct ShmBufferReleaseFlag(Arc<AtomicBool>);
+
 struct ShmSlot {
     _file: tempfile::NamedTempFile,
     mmap: MmapMut,
-    _pool: wl_shm_pool::WlShmPool,
+    pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
+    busy: Arc<AtomicBool>,
     width: u32,
     height: u32,
+}
+
+impl Drop for ShmSlot {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
 }
 
 impl ShmSlot {
@@ -49,6 +67,7 @@ impl ShmSlot {
         named.as_file().set_len(size as u64).expect("set shm len");
         let mmap = unsafe { MmapMut::map_mut(named.as_file()).expect("mmap shm") };
         let pool = shm.create_pool(named.as_file().as_fd(), size as i32, qh, ());
+        let busy = Arc::new(AtomicBool::new(false));
         let buffer = pool.create_buffer(
             0,
             width as i32,
@@ -56,72 +75,231 @@ impl ShmSlot {
             stride,
             wl_shm::Format::Argb8888,
             qh,
-            (),
+            ShmBufferReleaseFlag(Arc::clone(&busy)),
         );
         Self {
             _file: named,
             mmap,
-            _pool: pool,
+            pool,
             buffer,
+            busy,
             width,
             height,
         }
     }
+}
 
-    fn upload_pixmap_regions(&mut self, pixmap: &Pixmap, rects: &[PhysicalRect]) {
-        // Premultiplied RGBA -> Wayland wl_shm ARGB8888 (little-endian BGRA)
-        let w = self.width as usize;
-        let h = self.height as usize;
-        if pixmap.width() as usize != w || pixmap.height() as usize != h {
-            return;
+fn upload_pixmap_regions_into_slice(
+    dst_bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    pixmap: &Pixmap,
+    rects: &[PhysicalRect],
+    force_full: bool,
+) {
+    // Premultiplied RGBA -> Wayland wl_shm ARGB8888 (little-endian BGRA)
+    let w = width as usize;
+    let h = height as usize;
+    if pixmap.width() as usize != w || pixmap.height() as usize != h || dst_bgra.len() < w * h * 4 {
+        return;
+    }
+    let is_full = force_full
+        || rects.is_empty()
+        || rects
+            .iter()
+            .any(|r| r.x <= 0 && r.y <= 0 && r.width >= width as i32 && r.height >= height as i32);
+    if is_full {
+        for (dst, src) in dst_bgra[..w * h * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pixmap.data().as_chunks::<4>().0.iter())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
         }
-        let is_full = rects.is_empty()
-            || rects
-                .iter()
-                .any(|r| r.x <= 0 && r.y <= 0 && r.width >= self.width as i32 && r.height >= self.height as i32);
-        if is_full {
-            for (dst, src) in self
-                .mmap
+        return;
+    }
+    let src_all = pixmap.data();
+    let stride = w * 4;
+    for r in rects {
+        let x0 = r.x.max(0) as usize;
+        let y0 = r.y.max(0) as usize;
+        let x1 = (r.x.saturating_add(r.width).max(0) as usize).min(w);
+        let y1 = (r.y.saturating_add(r.height).max(0) as usize).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        for y in y0..y1 {
+            let off = y * stride + x0 * 4;
+            let dst_row = &mut dst_bgra[off..off + row_bytes];
+            let src_row = &src_all[off..off + row_bytes];
+            for (dst, src) in dst_row
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(pixmap.data().as_chunks::<4>().0.iter())
+                .zip(src_row.as_chunks::<4>().0.iter())
             {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
                 dst[3] = src[3];
             }
-            return;
         }
-        let src_all = pixmap.data();
-        let stride = w * 4;
-        for r in rects {
-            let x0 = r.x.max(0) as usize;
-            let y0 = r.y.max(0) as usize;
-            let x1 = (r.x.saturating_add(r.width).max(0) as usize).min(w);
-            let y1 = (r.y.saturating_add(r.height).max(0) as usize).min(h);
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let row_bytes = (x1 - x0) * 4;
-            for y in y0..y1 {
-                let off = y * stride + x0 * 4;
-                let dst_row = &mut self.mmap[off..off + row_bytes];
-                let src_row = &src_all[off..off + row_bytes];
-                for (dst, src) in dst_row
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(src_row.as_chunks::<4>().0.iter())
-                {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = src[3];
-                }
+    }
+}
+
+struct SlotSync {
+    busy: Arc<AtomicBool>,
+    /// 新分配槽位或另一槽位发生全屏重绘/脏区溢出时置 true，保证下次复用该槽位时整帧同步
+    needs_full_sync: bool,
+    /// 自本槽位上次提交以来，另一槽位所提交的增量脏区（Wayland buffer_age=2 同步集合）
+    pending_damage: Vec<PhysicalRect>,
+}
+
+impl SlotSync {
+    fn new(busy: Arc<AtomicBool>) -> Self {
+        Self {
+            busy,
+            needs_full_sync: true,
+            pending_damage: Vec::new(),
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+}
+
+struct DoubleSlotScheduler {
+    slots: [SlotSync; 2],
+    width: u32,
+    height: u32,
+    next_hint: usize,
+    upload_scratch: Vec<PhysicalRect>,
+}
+
+impl DoubleSlotScheduler {
+    fn new(busy0: Arc<AtomicBool>, busy1: Arc<AtomicBool>, width: u32, height: u32) -> Self {
+        Self {
+            slots: [SlotSync::new(busy0), SlotSync::new(busy1)],
+            width,
+            height,
+            next_hint: 0,
+            upload_scratch: Vec::with_capacity(MAX_PENDING_SLOT_DAMAGE + 8),
+        }
+    }
+
+    fn has_free_slot(&self) -> bool {
+        !self.slots[0].is_busy() || !self.slots[1].is_busy()
+    }
+
+    fn pick_free_slot(&self) -> Option<usize> {
+        let first = self.next_hint & 1;
+        let second = 1 - first;
+        if !self.slots[first].is_busy() {
+            Some(first)
+        } else if !self.slots[second].is_busy() {
+            Some(second)
+        } else {
+            None
+        }
+    }
+
+    /// 选取空闲槽位、计算 (chosen_slot, force_full, &upload_rects) 并原子置位 busy + 同步对端槽位脏区欠账
+    fn plan_acquire(&mut self, damage: &[PhysicalRect]) -> Option<(usize, bool)> {
+        let chosen = self.pick_free_slot()?;
+        let other = 1 - chosen;
+        let damage_is_full = damage.is_empty()
+            || damage.iter().any(|r| {
+                r.x <= 0 && r.y <= 0 && r.width >= self.width as i32 && r.height >= self.height as i32
+            });
+
+        self.upload_scratch.clear();
+        let force_full = self.slots[chosen].needs_full_sync || damage_is_full;
+        if !force_full {
+            self.upload_scratch
+                .extend_from_slice(&self.slots[chosen].pending_damage);
+            self.upload_scratch.extend_from_slice(damage);
+        }
+
+        {
+            let slot = &mut self.slots[chosen];
+            slot.needs_full_sync = false;
+            slot.pending_damage.clear();
+            slot.busy.store(true, Ordering::Release);
+        }
+
+        let other_slot = &mut self.slots[other];
+        if !other_slot.needs_full_sync {
+            if damage_is_full
+                || other_slot.pending_damage.len().saturating_add(damage.len())
+                    > MAX_PENDING_SLOT_DAMAGE
+            {
+                other_slot.needs_full_sync = true;
+                other_slot.pending_damage.clear();
+            } else {
+                other_slot.pending_damage.extend_from_slice(damage);
             }
         }
+
+        self.next_hint = other;
+        Some((chosen, force_full))
+    }
+}
+
+/// 2-slot 双缓冲 `wl_shm` 缓冲池：
+/// - 严格遵循 `wl_buffer::Event::Release` 释放语义，绝不覆写合成器仍在读取的在途槽位；
+/// - 自动维护跨槽位 `pending_damage`（buffer_age = 2），保证局部更新在双槽交替下 100% 位精确无撕裂。
+struct DoubleShmPool {
+    slots: [ShmSlot; 2],
+    scheduler: DoubleSlotScheduler,
+}
+
+impl DoubleShmPool {
+    fn create(shm: &wl_shm::WlShm, width: u32, height: u32, qh: &QueueHandle<GalleryApp>) -> Self {
+        let s0 = ShmSlot::create(shm, width, height, qh);
+        let s1 = ShmSlot::create(shm, width, height, qh);
+        let scheduler = DoubleSlotScheduler::new(
+            Arc::clone(&s0.busy),
+            Arc::clone(&s1.busy),
+            width,
+            height,
+        );
+        Self {
+            slots: [s0, s1],
+            scheduler,
+        }
+    }
+
+    fn matches_size(&self, width: u32, height: u32) -> bool {
+        self.scheduler.width == width && self.scheduler.height == height
+    }
+
+    fn has_free_slot(&self) -> bool {
+        self.scheduler.has_free_slot()
+    }
+
+    /// 选取空闲槽位、应用（本槽历史欠账 + 当前帧脏区）并标记为占用，返回待 attach 的 `WlBuffer` 引用
+    fn acquire_and_upload(
+        &mut self,
+        pixmap: &Pixmap,
+        damage: &[PhysicalRect],
+    ) -> Option<&wl_buffer::WlBuffer> {
+        let (chosen, force_full) = self.scheduler.plan_acquire(damage)?;
+        let slot = &mut self.slots[chosen];
+        upload_pixmap_regions_into_slice(
+            &mut slot.mmap,
+            slot.width,
+            slot.height,
+            pixmap,
+            &self.scheduler.upload_scratch,
+            force_full,
+        );
+        Some(&self.slots[chosen].buffer)
     }
 }
 
@@ -135,14 +313,14 @@ struct GalleryApp {
     output: Option<wl_output::WlOutput>,
     dmabuf_caps: DmaBufClientCapabilities,
 
-    /// Surface 1: Underlay（不绑定 z_glass_surface_v1，位于液态玻璃下方供折射）
+    /// Surface 1: Underlay（不绑定 z_glass_surface_v1，位于液态玻璃下方供折射，2-slot 双缓冲防撕裂）
     underlay_surface: Option<wl_surface::WlSurface>,
-    underlay_shm: Option<ShmSlot>,
+    underlay_shm: Option<DoubleShmPool>,
 
-    /// Surface 2: Glass + Foreground Overlay（绑定 z_glass_surface_v1 v3）
+    /// Surface 2: Glass + Foreground Overlay（绑定 z_glass_surface_v1 v3，2-slot 双缓冲防撕裂）
     overlay_surface: Option<wl_surface::WlSurface>,
     glass_surface: Option<z_glass_surface_v1::ZGlassSurfaceV1>,
-    overlay_shm: Option<ShmSlot>,
+    overlay_shm: Option<DoubleShmPool>,
 
     /// 内存换流畅度：持久化复用双 `Pixmap`、三层保留缓存（Static/Dynamic/Transient）与 6 域精确版本号追踪器
     underlay_px: Option<Pixmap>,
@@ -237,18 +415,18 @@ impl GalleryApp {
             let need_u = self
                 .underlay_shm
                 .as_ref()
-                .map(|s| s.width != self.width || s.height != self.height)
+                .map(|p| !p.matches_size(self.width, self.height))
                 .unwrap_or(true);
             if need_u {
-                self.underlay_shm = Some(ShmSlot::create(shm, self.width, self.height, qh));
+                self.underlay_shm = Some(DoubleShmPool::create(shm, self.width, self.height, qh));
             }
             let need_o = self
                 .overlay_shm
                 .as_ref()
-                .map(|s| s.width != self.width || s.height != self.height)
+                .map(|p| !p.matches_size(self.width, self.height))
                 .unwrap_or(true);
             if need_o {
-                self.overlay_shm = Some(ShmSlot::create(shm, self.width, self.height, qh));
+                self.overlay_shm = Some(DoubleShmPool::create(shm, self.width, self.height, qh));
             }
         }
         let need_px = self
@@ -284,6 +462,12 @@ impl GalleryApp {
         ) else {
             return;
         };
+
+        // 若任一表面的双缓冲槽位均被合成器占用，暂缓渲染等待 wl_buffer::Event::Release 到达（避免帧内读写竞争与丢失脏区）
+        if !u_shm.has_free_slot() || !o_shm.has_free_slot() {
+            self.needs_redraw = true;
+            return;
+        }
 
         let palette = self.palette;
         let pointer_pos = self.pointer_pos;
@@ -343,25 +527,27 @@ impl GalleryApp {
         );
         let damage = &res.damage_rects;
 
-        // 1. 局部 RGBA->BGRA 转换并向 Underlay 表面推送精确 damage_buffer（完全静止帧跳过上传）
+        // 1. 选取空闲 Underlay 槽位做局部 RGBA->BGRA 转换并向 Underlay 表面推送精确 damage_buffer（完全静止帧跳过上传）
         if !damage.is_empty() {
-            u_shm.upload_pixmap_regions(underlay_px, damage);
-            u_surf.attach(Some(&u_shm.buffer), 0, 0);
-            for d in damage {
-                u_surf.damage_buffer(d.x, d.y, d.width, d.height);
+            if let Some(u_buf) = u_shm.acquire_and_upload(underlay_px, damage) {
+                u_surf.attach(Some(u_buf), 0, 0);
+                for d in damage {
+                    u_surf.damage_buffer(d.x, d.y, d.width, d.height);
+                }
+                u_surf.commit();
             }
-            u_surf.commit();
         }
 
-        // 2. 通过 z_glass_surface_v1 v3 发射全部液态玻璃与色波参数，并局部更新 Overlay 表面
+        // 2. 通过 z_glass_surface_v1 v3 发射全部液态玻璃与色波参数，并向空闲 Overlay 槽位局部更新
         if let Some(gs) = &self.glass_surface {
             emit_glass_frame(gs, &self.panels_scratch, sweep.as_ref());
         }
         if !damage.is_empty() {
-            o_shm.upload_pixmap_regions(overlay_px, damage);
-            o_surf.attach(Some(&o_shm.buffer), 0, 0);
-            for d in damage {
-                o_surf.damage_buffer(d.x, d.y, d.width, d.height);
+            if let Some(o_buf) = o_shm.acquire_and_upload(overlay_px, damage) {
+                o_surf.attach(Some(o_buf), 0, 0);
+                for d in damage {
+                    o_surf.damage_buffer(d.x, d.y, d.width, d.height);
+                }
             }
         }
         let _cb = o_surf.frame(qh, ());
@@ -420,8 +606,19 @@ impl Dispatch<wl_shm::WlShm, ()> for GalleryApp {
 impl Dispatch<wl_shm_pool::WlShmPool, ()> for GalleryApp {
     fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
-impl Dispatch<wl_buffer::WlBuffer, ()> for GalleryApp {
-    fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+impl Dispatch<wl_buffer::WlBuffer, ShmBufferReleaseFlag> for GalleryApp {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        data: &ShmBufferReleaseFlag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            data.0.store(false, Ordering::Release);
+        }
+    }
 }
 impl Dispatch<z_glass_shell_v1::ZGlassShellV1, ()> for GalleryApp {
     fn event(_: &mut Self, _: &z_glass_shell_v1::ZGlassShellV1, _: z_glass_shell_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
@@ -1109,5 +1306,121 @@ fn run_client_damage_sweep_bench(iters: usize) {
             "| {:5.1}% | {:4}x{:<4} | {:6.2}% | {:12.3} | {:9.3} | {:6.2}x | {} |",
             pct, rw, rh, actual_pct, partial_ms, full_ms, speedup, winner
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paint_rect(px: &mut Pixmap, rect: PhysicalRect, rgba: [u8; 4]) {
+        let w = px.width() as usize;
+        let data = px.data_mut();
+        for y in rect.y.max(0) as usize..(rect.y + rect.height) as usize {
+            for x in rect.x.max(0) as usize..(rect.x + rect.width) as usize {
+                let off = (y * w + x) * 4;
+                data[off..off + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+
+    fn expected_bgra(px: &Pixmap) -> Vec<u8> {
+        let mut out = vec![0u8; px.data().len()];
+        upload_pixmap_regions_into_slice(&mut out, px.width(), px.height(), px, &[], true);
+        out
+    }
+
+    #[test]
+    fn double_buffered_shm_scheduler_prevents_tearing_and_syncs_partial_damage_bit_exact() {
+        let (w, h) = (32u32, 24u32);
+        let busy0 = Arc::new(AtomicBool::new(false));
+        let busy1 = Arc::new(AtomicBool::new(false));
+        let mut sched = DoubleSlotScheduler::new(Arc::clone(&busy0), Arc::clone(&busy1), w, h);
+        let mut bufs = [vec![0u8; (w * h * 4) as usize], vec![0u8; (w * h * 4) as usize]];
+
+        let mut px = Pixmap::new(w, h).unwrap();
+        paint_rect(
+            &mut px,
+            PhysicalRect {
+                x: 0,
+                y: 0,
+                width: w as i32,
+                height: h as i32,
+            },
+            [10, 20, 30, 255],
+        );
+
+        // Frame 1: 全屏写入 Slot 0，Slot 0 保持 busy（模拟合成器正在持有/读取）
+        let full = [PhysicalRect {
+            x: 0,
+            y: 0,
+            width: w as i32,
+            height: h as i32,
+        }];
+        let (s0, f0) = sched.plan_acquire(&full).expect("slot 0 must be free");
+        assert_eq!(s0, 0);
+        assert!(f0);
+        upload_pixmap_regions_into_slice(&mut bufs[s0], w, h, &px, &sched.upload_scratch, f0);
+        assert_eq!(bufs[0], expected_bgra(&px));
+        assert!(busy0.load(Ordering::Acquire));
+
+        // Frame 2: 局部脏区 A 写入 Slot 1（Slot 0 仍 busy，不可覆写！Slot 1 首次使用自动全量同步）
+        let rect_a = PhysicalRect {
+            x: 2,
+            y: 2,
+            width: 8,
+            height: 6,
+        };
+        paint_rect(&mut px, rect_a, [200, 40, 80, 255]);
+        let (s1, f1) = sched.plan_acquire(&[rect_a]).expect("slot 1 must be free");
+        assert_eq!(s1, 1);
+        assert!(f1, "fresh slot 1 must perform initial full sync");
+        upload_pixmap_regions_into_slice(&mut bufs[s1], w, h, &px, &sched.upload_scratch, f1);
+        assert_eq!(bufs[1], expected_bgra(&px));
+
+        // 此时双槽均 busy：再次申请必须返回 None，绝不覆写正在读取的槽位
+        assert!(!sched.has_free_slot());
+        assert!(sched.plan_acquire(&[rect_a]).is_none());
+
+        // 模拟合成器处理 Frame 2 commit 后发送 wl_buffer.release() 释放 Slot 0
+        busy0.store(false, Ordering::Release);
+        assert!(sched.has_free_slot());
+
+        // Frame 3: 局部脏区 B 写入已释放的 Slot 0，自动补齐 Frame 2 的 rect_a 欠账 + Frame 3 的 rect_b
+        let rect_b = PhysicalRect {
+            x: 16,
+            y: 10,
+            width: 10,
+            height: 8,
+        };
+        paint_rect(&mut px, rect_b, [30, 220, 140, 255]);
+        let (s2, f2) = sched
+            .plan_acquire(&[rect_b])
+            .expect("released slot 0 must be acquired");
+        assert_eq!(s2, 0);
+        assert!(!f2, "steady-state partial damage should not force full upload");
+        upload_pixmap_regions_into_slice(&mut bufs[s2], w, h, &px, &sched.upload_scratch, f2);
+        assert_eq!(
+            bufs[0],
+            expected_bgra(&px),
+            "slot 0 must be 100% bit-exact after syncing buffer_age=2 pending damage (rect_a + rect_b)"
+        );
+
+        // 模拟合成器释放 Slot 1 -> Frame 4 写入局部脏区 C 到 Slot 1，同步 rect_b + rect_c
+        busy1.store(false, Ordering::Release);
+        let rect_c = PhysicalRect {
+            x: 4,
+            y: 14,
+            width: 6,
+            height: 6,
+        };
+        paint_rect(&mut px, rect_c, [250, 190, 20, 255]);
+        let (s3, f3) = sched
+            .plan_acquire(&[rect_c])
+            .expect("released slot 1 must be acquired");
+        assert_eq!(s3, 1);
+        assert!(!f3);
+        upload_pixmap_regions_into_slice(&mut bufs[s3], w, h, &px, &sched.upload_scratch, f3);
+        assert_eq!(bufs[1], expected_bgra(&px));
     }
 }

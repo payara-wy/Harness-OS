@@ -646,9 +646,28 @@ impl ApplicationHandler for InteractiveApp {
                 let _ = self.recreate_swapchain();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.wl_server
-                    .state
-                    .send_pointer_motion(position.x, position.y);
+                let (phys_w, phys_h) = self
+                    .swapchain
+                    .as_ref()
+                    .filter(|sc| sc.extent.width > 0 && sc.extent.height > 0)
+                    .map(|sc| (sc.extent.width, sc.extent.height))
+                    .or_else(|| {
+                        self.window.as_ref().map(|w| {
+                            let s = w.inner_size();
+                            (s.width, s.height)
+                        })
+                    })
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .unwrap_or((self.width, self.height));
+                let (lx, ly) = map_physical_cursor_to_logical(
+                    position.x,
+                    position.y,
+                    self.width,
+                    self.height,
+                    phys_w,
+                    phys_h,
+                );
+                self.wl_server.state.send_pointer_motion(lx, ly);
                 let _ = self.wl_server.display.flush_clients();
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -791,6 +810,20 @@ impl Drop for InteractiveApp {
     }
 }
 
+/// 将 winit 物理窗口像素坐标按当前 Swapchain 物理尺寸重映射回合成器逻辑尺寸（防止平铺缩放/HiDPI 下点击与追光偏移）
+pub(crate) fn map_physical_cursor_to_logical(
+    pos_x: f64,
+    pos_y: f64,
+    logical_w: u32,
+    logical_h: u32,
+    physical_w: u32,
+    physical_h: u32,
+) -> (f64, f64) {
+    let sx = logical_w.max(1) as f64 / physical_w.max(1) as f64;
+    let sy = logical_h.max(1) as f64 / physical_h.max(1) as f64;
+    (pos_x * sx, pos_y * sy)
+}
+
 pub fn run_interactive_window(
     wl_server: WaylandCompositorServer,
     width: u32,
@@ -813,4 +846,24 @@ pub fn run_interactive_window(
         last_frame: Instant::now(),
     };
     event_loop.run_app(&mut app).expect("run interactive window");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_physical_cursor_to_logical;
+
+    #[test]
+    fn cursor_mapping_scales_physical_swapchain_extent_to_logical_compositor_coords() {
+        // 1:1 无缩放
+        let (x1, y1) = map_physical_cursor_to_logical(720.0, 450.0, 1440, 900, 1440, 900);
+        assert!((x1 - 720.0).abs() < 1e-6 && (y1 - 450.0).abs() < 1e-6);
+
+        // HiDPI 2x 放大（Swapchain = 2880x1800，逻辑 = 1440x900）
+        let (x2, y2) = map_physical_cursor_to_logical(1440.0, 900.0, 1440, 900, 2880, 1800);
+        assert!((x2 - 720.0).abs() < 1e-6 && (y2 - 450.0).abs() < 1e-6);
+
+        // 平铺 WM 压缩窗口（Swapchain = 720x600，逻辑 = 1440x900）
+        let (x3, y3) = map_physical_cursor_to_logical(360.0, 300.0, 1440, 900, 720, 600);
+        assert!((x3 - 720.0).abs() < 1e-6 && (y3 - 450.0).abs() < 1e-6);
+    }
 }

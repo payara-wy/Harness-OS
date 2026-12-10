@@ -70,6 +70,50 @@ impl WaveSweepRenderer {
         frag_spv: &[u32],
         pipeline_cache: vk::PipelineCache,
     ) -> Result<Self, vk::Result> {
+        struct InitCleanup<'a> {
+            device: &'a ash::Device,
+            descriptor_set_layout: Option<vk::DescriptorSetLayout>,
+            descriptor_pool: Option<vk::DescriptorPool>,
+            pipeline_layout: Option<vk::PipelineLayout>,
+            vert_module: Option<vk::ShaderModule>,
+            frag_module: Option<vk::ShaderModule>,
+            pipeline: Option<vk::Pipeline>,
+        }
+        impl Drop for InitCleanup<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(p) = self.pipeline {
+                        self.device.destroy_pipeline(p, None);
+                    }
+                    if let Some(pl) = self.pipeline_layout {
+                        self.device.destroy_pipeline_layout(pl, None);
+                    }
+                    if let Some(vm) = self.vert_module {
+                        self.device.destroy_shader_module(vm, None);
+                    }
+                    if let Some(fm) = self.frag_module {
+                        self.device.destroy_shader_module(fm, None);
+                    }
+                    if let Some(dp) = self.descriptor_pool {
+                        self.device.destroy_descriptor_pool(dp, None);
+                    }
+                    if let Some(dsl) = self.descriptor_set_layout {
+                        self.device.destroy_descriptor_set_layout(dsl, None);
+                    }
+                }
+            }
+        }
+
+        let mut cleanup = InitCleanup {
+            device: &device,
+            descriptor_set_layout: None,
+            descriptor_pool: None,
+            pipeline_layout: None,
+            vert_module: None,
+            frag_module: None,
+            pipeline: None,
+        };
+
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -79,6 +123,7 @@ impl WaveSweepRenderer {
             &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
             None,
         )?;
+        cleanup.descriptor_set_layout = Some(descriptor_set_layout);
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -90,6 +135,7 @@ impl WaveSweepRenderer {
                 .max_sets(1),
             None,
         )?;
+        cleanup.descriptor_pool = Some(descriptor_pool);
 
         let descriptor_set = device.allocate_descriptor_sets(
             &vk::DescriptorSetAllocateInfo::default()
@@ -120,11 +166,14 @@ impl WaveSweepRenderer {
                 .push_constant_ranges(&push_range),
             None,
         )?;
+        cleanup.pipeline_layout = Some(pipeline_layout);
 
         let vert_module =
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vert_spv), None)?;
+        cleanup.vert_module = Some(vert_module);
         let frag_module =
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(frag_spv), None)?;
+        cleanup.frag_module = Some(frag_module);
 
         let entry = c"main";
         let stages = [
@@ -184,6 +233,9 @@ impl WaveSweepRenderer {
         let pipeline = device
             .create_graphics_pipelines(pipeline_cache, &[gp_info], None)
             .map_err(|(_, e)| e)?[0];
+        cleanup.pipeline = Some(pipeline);
+
+        std::mem::forget(cleanup);
 
         Ok(Self {
             device,

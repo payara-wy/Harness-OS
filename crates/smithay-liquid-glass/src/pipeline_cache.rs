@@ -3,11 +3,18 @@
 //! 解决真实显卡（AMD / Intel / NVIDIA / ARM Mali / Adreno / Apple Silicon）与软件驱动冷启动期间
 //! SPIR-V → GPU ISA 编译卡顿（100–600ms → < 2ms），并在 Live ISO 只读根文件系统下优雅降级。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
 const MAX_CACHE_READ_BYTES: usize = 64 * 1024 * 1024;
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_cache_path(path: &Path) -> PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("vkcache.tmp.{}.{seq}", std::process::id()))
+}
 
 /// 封装持久化 `VkPipelineCache`，所有 4 条 Vulkan 管线共享此实例。
 pub struct VulkanPipelineCache {
@@ -53,7 +60,7 @@ impl VulkanPipelineCache {
         })
     }
 
-    /// 原子化将最新管线缓存落盘（写入同目录临时文件后 `rename`，防并发/掉电损坏；只读文件系统静默跳过）。
+    /// 原子化将最新管线缓存落盘（写入同目录唯一临时文件后 `rename`，防多线程/多进程竞争与掉电损坏；只读文件系统静默跳过）。
     pub fn save(&self) -> usize {
         let Some(ref path) = self.path else {
             return 0;
@@ -73,7 +80,7 @@ impl VulkanPipelineCache {
                 return 0;
             }
         }
-        let tmp = path.with_extension(format!("vkcache.tmp.{}", std::process::id()));
+        let tmp = unique_tmp_cache_path(path);
         if std::fs::write(&tmp, &bytes).is_ok() {
             if std::fs::rename(&tmp, path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
@@ -81,6 +88,7 @@ impl VulkanPipelineCache {
             }
             return bytes.len();
         }
+        let _ = std::fs::remove_file(&tmp);
         0
     }
 
@@ -95,5 +103,33 @@ impl Drop for VulkanPipelineCache {
         unsafe {
             self.device.destroy_pipeline_cache(self.handle, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn pipeline_cache_tmp_paths_are_unique_across_concurrent_threads() {
+        let base = PathBuf::from("/tmp/lg_test_pipeline.vkcache");
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let b = base.clone();
+                std::thread::spawn(move || {
+                    (0..32)
+                        .map(|_| unique_tmp_cache_path(&b))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for p in h.join().expect("thread panicked") {
+                assert!(seen.insert(p), "duplicate pipeline cache tmp path generated");
+            }
+        }
+        assert_eq!(seen.len(), 16 * 32);
     }
 }
