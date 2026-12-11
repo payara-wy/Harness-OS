@@ -480,6 +480,25 @@ pub struct ResolvedRuntimeConfig {
     pub use_sharp_bicubic: bool,
 }
 
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(unix)]
+fn uid_scoped_tmp_cache_dir() -> PathBuf {
+    match current_euid() {
+        Some(uid) => PathBuf::from(format!("/tmp/liquid-glass-cache-{uid}")),
+        None => PathBuf::from(format!("/tmp/liquid-glass-cache-p{}", std::process::id())),
+    }
+}
+
+#[cfg(not(unix))]
+fn uid_scoped_tmp_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("liquid-glass-cache")
+}
+
 fn default_persistent_cache_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         if !xdg.trim().is_empty() {
@@ -491,7 +510,7 @@ fn default_persistent_cache_dir() -> PathBuf {
             return PathBuf::from(home).join(".cache").join("liquid-glass");
         }
     }
-    PathBuf::from("/tmp/liquid-glass-cache")
+    uid_scoped_tmp_cache_dir()
 }
 
 fn tmpfs_fallback_cache_dir() -> PathBuf {
@@ -500,21 +519,67 @@ fn tmpfs_fallback_cache_dir() -> PathBuf {
             return PathBuf::from(rt).join("liquid-glass-cache");
         }
     }
-    PathBuf::from("/tmp/liquid-glass-cache")
+    uid_scoped_tmp_cache_dir()
 }
 
-/// 探测目录是否可创建且可写入（Live ISO 只读根文件系统上安全返回 `false` 而绝不 panic）
+/// 校验目录在 Unix 下非符号链接且归属当前 UID，并收紧共享 `/tmp` 子目录权限为 `0o700`。
+fn verify_private_cache_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        if let Some(uid) = current_euid() {
+            if meta.uid() != uid {
+                return false;
+            }
+        }
+        if dir.starts_with("/tmp") || dir.starts_with("/var/tmp") {
+            if dir == Path::new("/tmp") || dir == Path::new("/var/tmp") {
+                return false;
+            }
+            if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 探测目录是否可创建且可写入（Live ISO 只读根文件系统上安全返回 `false` 而绝不 panic）；
+/// 同时防御多用户 `/tmp` 符号链接覆盖与非本 UID 预创建目录投毒。
 pub fn is_dir_writable_or_creatable(dir: &Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+        }
+    }
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".lg_probe_{}", std::process::id()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&probe)
+    if !verify_private_cache_dir(dir) {
+        return false;
+    }
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".lg_probe_{}_{seq}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             true

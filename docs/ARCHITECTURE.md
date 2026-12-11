@@ -70,7 +70,7 @@ To achieve true physical refraction where glass bends and magnifies tracks, marq
 
 ## 4. Formal 3-Tier Render Resource Classification & 6-Domain Precision Invalidation
 
-All client-side rendering resources are formally partitioned into three strictly isolated tiers managed by [`RetainedLayerCache`](file:///home/antigravity/payara-wy/Harness-OS/crates/harness-glass-kit/src/retained_cache.rs):
+All client-side rendering resources are formally partitioned into three strictly isolated tiers managed by [`RetainedLayerCache`](../crates/harness-glass-kit/src/retained_cache.rs):
 
 | Tier | Enum Variant | Owned Visual Resources | Triggering Invalidation Domains | Typical Frame Cost (`1440×900`) |
 |---|---|---|---|---:|

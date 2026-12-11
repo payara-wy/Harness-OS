@@ -635,6 +635,30 @@ impl RetainedLayerCache {
                     damage_rects: vec![full_rect],
                     damage_area_pct: 100.0,
                 };
+            } else {
+                // 缓存位图分配失败（如极低内存 OOM）时清理半残状态并优雅降级为直绘路径，绝不触发 unreachable! Panic
+                self.invalidate();
+                self.static_underlay = None;
+                self.static_overlay = None;
+                self.dynamic_underlay = None;
+                self.dynamic_overlay = None;
+                underlay.data_mut().fill(0);
+                overlay.data_mut().fill(0);
+                panels.clear();
+                *sweep = None;
+                build_static(ctx, underlay, overlay, panels);
+                let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
+                let _ = build_transient(ctx, underlay, overlay, panels);
+                self.last_damage_area_pct = 100.0;
+                return ThreeLayerFrameResult {
+                    static_hit: false,
+                    dynamic_hit: false,
+                    transient_hit: false,
+                    invalidation,
+                    used_full_frame_fallback: true,
+                    damage_rects: vec![full_rect],
+                    damage_area_pct: 100.0,
+                };
             }
         }
 
@@ -651,7 +675,24 @@ impl RetainedLayerCache {
                 self.dynamic_underlay.as_mut(),
                 self.dynamic_overlay.as_mut(),
             ) else {
-                unreachable!();
+                self.invalidate();
+                underlay.data_mut().fill(0);
+                overlay.data_mut().fill(0);
+                panels.clear();
+                *sweep = None;
+                build_static(ctx, underlay, overlay, panels);
+                let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
+                let _ = build_transient(ctx, underlay, overlay, panels);
+                self.last_damage_area_pct = 100.0;
+                return ThreeLayerFrameResult {
+                    static_hit: false,
+                    dynamic_hit: false,
+                    transient_hit: false,
+                    invalidation,
+                    used_full_frame_fallback: true,
+                    damage_rects: vec![full_rect],
+                    damage_area_pct: 100.0,
+                };
             };
 
             // 1. 按上一帧动态脏区从 Static 快照恢复 Dynamic 基准
@@ -758,7 +799,24 @@ impl RetainedLayerCache {
             self.dynamic_underlay.as_ref(),
             self.dynamic_overlay.as_ref(),
         ) else {
-            unreachable!();
+            self.invalidate();
+            underlay.data_mut().fill(0);
+            overlay.data_mut().fill(0);
+            panels.clear();
+            *sweep = None;
+            build_static(ctx, underlay, overlay, panels);
+            let _ = build_dynamic(ctx, underlay, overlay, panels, sweep);
+            let _ = build_transient(ctx, underlay, overlay, panels);
+            self.last_damage_area_pct = 100.0;
+            return ThreeLayerFrameResult {
+                static_hit: false,
+                dynamic_hit: false,
+                transient_hit: false,
+                invalidation,
+                used_full_frame_fallback: true,
+                damage_rects: vec![full_rect],
+                damage_area_pct: 100.0,
+            };
         };
 
         let mut used_full_fallback = false;

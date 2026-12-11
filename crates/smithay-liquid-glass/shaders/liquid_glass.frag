@@ -187,6 +187,9 @@ vec3 sampleBackdrop(vec2 uv, float rawLod) {
 
 void main() {
     GlassInstance inst = instances[vInstIdx];
+    if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {
+        discard;
+    }
     vec2 halfSize = inst.rect.zw * 0.5;
     vec2 centerPx = inst.rect.xy + halfSize;
 
@@ -200,15 +203,15 @@ void main() {
     vec2 p = vLocalPos / stretch;
     float dist = evalShape(p, inst, halfSize, hasDrops, hasBlob);
 
-    float shortSide = min(halfSize.x, halfSize.y) * 2.0;
-    float refH = min(shortSide, 108.0);
+    float shortSide = max(min(halfSize.x, halfSize.y) * 2.0, 1.0);
+    float refH = clamp(shortSide, 1.0, 108.0);
     float scale = max(refH / 120.0, 0.22);
 
     float press = clamp(inst.optics.w, 0.0, 1.0);
     float bevelRatio = (inst.optics.z > 0.01) ? inst.optics.z : 0.42;
     float bevelBase = refH * bevelRatio;
     float minBevel = min(refH * 0.36, 6.0);
-    float bevel = max(mix(bevelBase, min(refH * 0.52, bevelBase * 1.23), press), minBevel);
+    float bevel = max(max(mix(bevelBase, min(refH * 0.52, bevelBase * 1.23), press), minBevel), 1.0);
 
     float frost = clamp(inst.surface_fx.x, 0.0, 1.0);
     float innerScale = inst.surface_fx.y;
@@ -323,7 +326,7 @@ void main() {
         float deepBand = smoothstep(bevel * -0.73, bevel * -0.13, dist);
         glass *= dim1(1.0 - deepBand * left * innerStrength * 2.0);
 
-        float hx = (dist + bevel * 0.45) / (bevel * 0.26);
+        float hx = (dist + bevel * 0.45) / max(bevel * 0.26, 1e-3);
         float ring = exp(-hx * hx);
         glass *= dim1(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * innerStrength * 1.5);
     }

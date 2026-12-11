@@ -483,7 +483,12 @@ impl LiquidGlassRenderer {
         instance_offset: u32,
         instance_count: u32,
     ) {
-        if instance_count == 0 {
+        let start = instance_offset as usize;
+        if instance_count == 0 || start >= self.max_instances {
+            return;
+        }
+        let safe_count = (instance_count as usize).min(self.max_instances - start) as u32;
+        if safe_count == 0 {
             return;
         }
         self.device
@@ -501,7 +506,11 @@ impl LiquidGlassRenderer {
             screen_size: [screen_width, screen_height],
             pointer_pos,
             instance_offset,
-            light_mix,
+            light_mix: if light_mix.is_finite() {
+                light_mix.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             mip_lod_bias: self.mip_lod_bias,
             sharp_bicubic: if self.sharp_bicubic { 1.0 } else { 0.0 },
         };
@@ -512,7 +521,7 @@ impl LiquidGlassRenderer {
             0,
             bytemuck::bytes_of(&pc),
         );
-        self.device.cmd_draw(cmd, 4, instance_count, 0, 0);
+        self.device.cmd_draw(cmd, 4, safe_count, 0, 0);
     }
 }
 

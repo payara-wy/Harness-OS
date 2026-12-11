@@ -570,6 +570,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "smithay-liquid-glass",
+ "tempfile",
  "thiserror 1.0.69",
  "wayland-client",
  "wayland-protocols",

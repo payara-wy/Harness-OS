@@ -148,6 +148,8 @@ struct CachedTextMask {
     height: u32,
     /// 紧凑 1B/px 字形覆盖率蒙版（颜色无关，淡入淡出/深浅主题切换 100% 复用！）
     alpha: Vec<u8>,
+    /// Second-Chance / Clock LRU 访问位：命中时 O(1) 置位（零队列搬移与堆分配），淘汰时给予热点条目二次机会
+    referenced: bool,
 }
 
 struct TextMaskLru {
@@ -173,7 +175,7 @@ impl TextMaskLru {
         }
     }
 
-    /// 零堆分配查询：仅按 `&str` 哈希并精确比对，命中时零 `String::clone`！
+    /// 零堆分配查询：仅按 `&str` 哈希并精确比对，命中时零 `String::clone` 且 O(1) 刷新 Clock LRU 访问位！
     fn get_borrowed(
         &mut self,
         text: &str,
@@ -182,13 +184,14 @@ impl TextMaskLru {
         max_w_px: u32,
     ) -> Option<&CachedTextMask> {
         let h = hash_text_lookup(text, font_size_tenth, bold, max_w_px);
-        if let Some(bucket) = self.buckets.get(&h) {
-            for (k, v) in bucket {
+        if let Some(bucket) = self.buckets.get_mut(&h) {
+            for (k, v) in bucket.iter_mut() {
                 if k.font_size_tenth == font_size_tenth
                     && k.bold == bold
                     && k.max_w_px == max_w_px
                     && k.text == text
                 {
+                    v.referenced = true;
                     self.hits += 1;
                     return Some(v);
                 }
@@ -220,25 +223,35 @@ impl TextMaskLru {
         None
     }
 
-    fn insert(&mut self, key: TextCacheKey, val: CachedTextMask) {
+    fn insert(&mut self, key: TextCacheKey, mut val: CachedTextMask) {
         let entry_bytes = val.alpha.len() + key.text.len() + 64;
         if entry_bytes > self.budget_bytes {
             return;
         }
+        val.referenced = true;
         while self.bytes + entry_bytes > self.budget_bytes {
             let Some((old_h, old_key)) = self.order.pop_front() else {
                 break;
             };
+            let mut give_second_chance = false;
             if let Some(bucket) = self.buckets.get_mut(&old_h) {
                 if let Some(pos) = bucket.iter().position(|(k, _)| k == &old_key) {
-                    let (rk, rv) = bucket.swap_remove(pos);
-                    let removed = rv.alpha.len() + rk.text.len() + 64;
-                    self.bytes = self.bytes.saturating_sub(removed);
-                    self.entry_count = self.entry_count.saturating_sub(1);
+                    if bucket[pos].1.referenced {
+                        bucket[pos].1.referenced = false;
+                        give_second_chance = true;
+                    } else {
+                        let (rk, rv) = bucket.swap_remove(pos);
+                        let removed = rv.alpha.len() + rk.text.len() + 64;
+                        self.bytes = self.bytes.saturating_sub(removed);
+                        self.entry_count = self.entry_count.saturating_sub(1);
+                    }
                 }
                 if bucket.is_empty() {
                     self.buckets.remove(&old_h);
                 }
+            }
+            if give_second_chance {
+                self.order.push_back((old_h, old_key));
             }
         }
         let h = hash_text_lookup(&key.text, key.font_size_tenth, key.bold, key.max_w_px);
@@ -1601,6 +1614,7 @@ impl KitPainter {
                 width: bw,
                 height: bh,
                 alpha,
+                referenced: true,
             },
         );
         self.text_cache
@@ -2059,4 +2073,52 @@ fn sys_locale_or_en() -> String {
         }
     }
     "en-US".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dummy_mask(payload_len: usize) -> CachedTextMask {
+        CachedTextMask {
+            min_x: 0,
+            min_y: 0,
+            width: 8,
+            height: 8,
+            alpha: vec![255u8; payload_len],
+            referenced: false,
+        }
+    }
+
+    #[test]
+    fn text_mask_lru_retains_hot_entries_over_cold_entries_under_budget() {
+        // 每条记录约 100 + 5 + 64 = 169 字节；预算 560 字节刚好容纳 3 条
+        let mk_key = |s: &str| TextCacheKey {
+            text: s.to_string(),
+            font_size_tenth: 140,
+            bold: false,
+            max_w_px: 200,
+        };
+        let mut lru = TextMaskLru::new(1);
+        lru.budget_bytes = 560;
+        lru.insert(mk_key("cold1"), make_dummy_mask(100));
+        lru.insert(mk_key("hot_a"), make_dummy_mask(100));
+        lru.insert(mk_key("cold2"), make_dummy_mask(100));
+        // 插入 new_1：一轮时钟扫描将 cold1/hot_a/cold2 均降为 referenced=false，并淘汰队首 cold1
+        lru.insert(mk_key("new_1"), make_dummy_mask(100));
+        assert!(lru.get_borrowed_no_stats("cold1", 140, false, 200).is_none());
+        // 此时队列顺序为 [hot_a(ref=false), cold2(ref=false), new_1(ref=true)]：
+        // 命中一次 hot_a -> Second-Chance LRU 将 hot_a.referenced 重置为 true；
+        // 旧 FIFO 会在插入 new_2 时误淘汰队首 hot_a，而 Second-Chance LRU 必须保住 hot_a 并淘汰 cold2！
+        assert!(lru.get_borrowed("hot_a", 140, false, 200).is_some());
+        lru.insert(mk_key("new_2"), make_dummy_mask(100));
+        assert!(
+            lru.get_borrowed_no_stats("hot_a", 140, false, 200).is_some(),
+            "frequently accessed hot_a must survive eviction via Second-Chance LRU"
+        );
+        assert!(
+            lru.get_borrowed_no_stats("cold2", 140, false, 200).is_none(),
+            "unreferenced cold2 must be evicted before hot_a"
+        );
+    }
 }

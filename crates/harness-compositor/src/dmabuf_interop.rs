@@ -188,8 +188,11 @@ pub fn run_real_dmabuf_interop_test(
     height: u32,
     out_png: Option<&Path>,
 ) -> Result<DmaBufInteropReport, String> {
-    let runtime_dir =
-        std::env::temp_dir().join(format!("lg-dmabuf-interop-{}", std::process::id()));
+    let runtime_tempdir = tempfile::Builder::new()
+        .prefix("lg-dmabuf-interop-")
+        .tempdir()
+        .map_err(|e| format!("create secure temporary runtime_dir failed: {e}"))?;
+    let runtime_dir = runtime_tempdir.path().to_path_buf();
     let socket_name = "wayland-dmabuf-test-0";
     let mut server = WaylandCompositorServer::start_with_dmabuf(
         &runtime_dir,
@@ -437,7 +440,8 @@ pub fn run_real_dmabuf_interop_test(
         .map(|h| format!("{h:?}"))
         .unwrap_or_else(|| "NONE".to_string());
 
-    let _ = std::fs::remove_dir_all(&runtime_dir);
+    drop(server);
+    drop(runtime_tempdir);
     drop(exported);
 
     if max_color_error > 2 {

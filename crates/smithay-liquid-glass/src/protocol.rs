@@ -147,7 +147,7 @@ impl GlassSurfaceState {
         let mut s = guard.committed_sweep;
         s.origin_px[0] = (surface_origin_x + s.origin_px[0]) * scale;
         s.origin_px[1] = (surface_origin_y + s.origin_px[1]) * scale;
-        s
+        s.sanitized()
     }
 
     /// 读取已提交的面板并转换为屏幕物理像素坐标下的 `GlassInstance`
@@ -159,41 +159,157 @@ impl GlassSurfaceState {
         out: &mut Vec<GlassInstance>,
     ) -> u64 {
         let guard = self.lock_inner();
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
         for panel in &guard.committed {
+            if !panel.width.is_finite()
+                || !panel.height.is_finite()
+                || panel.width <= 0.0
+                || panel.height <= 0.0
+            {
+                continue;
+            }
             let rect = [
-                (surface_origin_x + panel.x) * scale,
-                (surface_origin_y + panel.y) * scale,
-                panel.width * scale,
-                panel.height * scale,
+                (surface_origin_x + panel.x) * safe_scale,
+                (surface_origin_y + panel.y) * safe_scale,
+                panel.width * safe_scale,
+                panel.height * safe_scale,
             ];
             let mut style = panel.style;
             for r in &mut style.corner_radii {
-                *r *= scale;
+                *r *= safe_scale;
             }
-            style.corner_radius *= scale;
-            style.refraction_px *= scale;
-            style.rim_width_px *= scale;
-            style.shadow_bleed_px *= scale;
-            style.outline_width_px *= scale;
-            style.press_light[0] *= scale;
-            style.press_light[1] *= scale;
-            style.press_light[2] *= scale;
-            style.blob.dx *= scale;
-            style.blob.dy *= scale;
-            style.blob.width *= scale;
-            style.blob.height *= scale;
-            style.blob.radius *= scale;
-            style.blob.melt_k *= scale;
-            style.blob.neck_x *= scale;
-            style.blob.neck_width *= scale;
+            style.corner_radius *= safe_scale;
+            style.refraction_px *= safe_scale;
+            style.rim_width_px *= safe_scale;
+            style.shadow_bleed_px *= safe_scale;
+            style.outline_width_px *= safe_scale;
+            style.press_light[0] *= safe_scale;
+            style.press_light[1] *= safe_scale;
+            style.press_light[2] *= safe_scale;
+            style.blob.dx *= safe_scale;
+            style.blob.dy *= safe_scale;
+            style.blob.width *= safe_scale;
+            style.blob.height *= safe_scale;
+            style.blob.radius *= safe_scale;
+            style.blob.melt_k *= safe_scale;
+            style.blob.neck_x *= safe_scale;
+            style.blob.neck_width *= safe_scale;
             for d in &mut style.droplets {
-                d.dx *= scale;
-                d.dy *= scale;
-                d.radius *= scale;
-                d.melt_k *= scale;
+                d.dx *= safe_scale;
+                d.dy *= safe_scale;
+                d.radius *= safe_scale;
+                d.melt_k *= safe_scale;
             }
-            out.push(GlassInstance::from_rect_and_style(rect, style));
+            let inst = GlassInstance::from_rect_and_style(rect, style);
+            if inst.rect[2] > 0.0 && inst.rect[3] > 0.0 {
+                out.push(inst);
+            }
         }
         guard.generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{GlassDroplet, GlassMorphBlob, GlassStyle, SweepWaveParams};
+
+    #[test]
+    fn protocol_and_glass_instance_sanitize_nan_inf_negative_and_overdraw() {
+        let gs = GlassSurfaceState::default();
+        // 1. 负/零/NaN 尺寸面板应被直接过滤，绝不流入片段着色器产生 0/0 NaN
+        gs.push_pending(PendingGlassPanel {
+            x: 10.0,
+            y: 10.0,
+            width: -50.0,
+            height: 40.0,
+            style: GlassStyle::default(),
+        });
+        gs.push_pending(PendingGlassPanel {
+            x: 10.0,
+            y: 10.0,
+            width: f32::NAN,
+            height: 40.0,
+            style: GlassStyle::default(),
+        });
+        // 2. 携带极端 shadow_bleed_px (Overdraw DoS)、NaN/Inf 光学参数的合法面板应被消毒至安全物理区间
+        gs.push_pending(PendingGlassPanel {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            width: 240.0,
+            height: 80.0,
+            style: GlassStyle {
+                corner_radius: f32::INFINITY,
+                corner_radii: [f32::NAN, -10.0, 9999.0, 12.0],
+                blur_lod: f32::INFINITY,
+                refraction_px: f32::NAN,
+                rim_width_px: -5.0,
+                shadow_bleed_px: 1_000_000.0,
+                shadow_alpha: 99.0,
+                magnification: f32::INFINITY,
+                blob: GlassMorphBlob {
+                    dx: f32::NAN,
+                    dy: 0.0,
+                    width: 1e7,
+                    height: -5.0,
+                    radius: f32::INFINITY,
+                    melt_k: 9999.0,
+                    neck_x: f32::NEG_INFINITY,
+                    neck_width: 9999.0,
+                },
+                droplets: [
+                    GlassDroplet {
+                        dx: f32::NAN,
+                        dy: 0.0,
+                        radius: 1e6,
+                        melt_k: f32::INFINITY,
+                    },
+                    GlassDroplet::default(),
+                    GlassDroplet::default(),
+                    GlassDroplet::default(),
+                ],
+                ..Default::default()
+            },
+        });
+        gs.set_pending_sweep(SweepWaveParams {
+            active: true,
+            origin_mode: 99,
+            origin_px: [f32::NAN, f32::INFINITY],
+            progress: f32::INFINITY,
+            lean: f32::NEG_INFINITY,
+            colors: [[f32::NAN, 2.0, -1.0, 0.5]; 4],
+        });
+        gs.commit();
+
+        let mut out = Vec::new();
+        gs.collect_instances(0.0, 0.0, 1.0, &mut out);
+        assert_eq!(out.len(), 1, "negative and NaN-sized panels must be filtered");
+        let inst = out[0];
+        // 检查整个 256B std430 GlassInstance 的全部 64 个 f32 槽位均为有限值（杜绝 NaN/Inf 污染着色器）
+        let all_lanes: &[f32] = bytemuck::cast_slice(std::slice::from_ref(&inst));
+        assert_eq!(all_lanes.len(), 64);
+        for (idx, &v) in all_lanes.iter().enumerate() {
+            assert!(v.is_finite(), "non-finite f32 leaked at GlassInstance lane {idx}: {v}");
+        }
+        assert!(
+            inst.extra[2] <= 256.0,
+            "shadow_bleed_px must be clamped <= 256px against Overdraw DoS (got {})",
+            inst.extra[2]
+        );
+        assert!(inst.extra[3] <= 1.0 && inst.extra[3] >= 0.0);
+
+        let sweep = gs.committed_sweep(0.0, 0.0, 1.0);
+        assert!(sweep.origin_mode <= 5);
+        assert!(sweep.origin_px[0].is_finite() && sweep.origin_px[1].is_finite());
+        assert!(sweep.progress.is_finite() && sweep.lean.is_finite());
+        for c in sweep.colors {
+            for ch in c {
+                assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+            }
+        }
     }
 }

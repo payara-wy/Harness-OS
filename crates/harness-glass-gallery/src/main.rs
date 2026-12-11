@@ -47,7 +47,7 @@ const MAX_PENDING_SLOT_DAMAGE: usize = 16;
 struct ShmBufferReleaseFlag(Arc<AtomicBool>);
 
 struct ShmSlot {
-    _file: tempfile::NamedTempFile,
+    _file: std::fs::File,
     mmap: MmapMut,
     pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
@@ -65,12 +65,19 @@ impl Drop for ShmSlot {
 
 impl ShmSlot {
     fn create(shm: &wl_shm::WlShm, width: u32, height: u32, qh: &QueueHandle<GalleryApp>) -> Self {
-        let stride = (width * 4) as i32;
-        let size = (stride as usize) * (height as usize);
-        let named = tempfile::NamedTempFile::new().expect("create wl_shm backing file");
-        named.as_file().set_len(size as u64).expect("set shm len");
-        let mmap = unsafe { MmapMut::map_mut(named.as_file()).expect("mmap shm") };
-        let pool = shm.create_pool(named.as_file().as_fd(), size as i32, qh, ());
+        let stride_u32 = width
+            .checked_mul(4)
+            .expect("wl_shm stride overflow for width * 4");
+        let stride = i32::try_from(stride_u32).expect("wl_shm stride exceeds i32::MAX");
+        let size = (stride_u32 as usize)
+            .checked_mul(height as usize)
+            .expect("wl_shm pool byte size overflow");
+        let pool_size_i32 = i32::try_from(size).expect("wl_shm pool size exceeds i32::MAX");
+        // 使用立即 unlink 的匿名临时文件（在 /tmp 中不留可见路径）
+        let file = tempfile::tempfile().expect("create anonymous wl_shm backing file");
+        file.set_len(size as u64).expect("set shm len");
+        let mmap = unsafe { MmapMut::map_mut(&file).expect("mmap shm") };
+        let pool = shm.create_pool(file.as_fd(), pool_size_i32, qh, ());
         let busy = Arc::new(AtomicBool::new(false));
         let buffer = pool.create_buffer(
             0,
@@ -82,7 +89,7 @@ impl ShmSlot {
             ShmBufferReleaseFlag(Arc::clone(&busy)),
         );
         Self {
-            _file: named,
+            _file: file,
             mmap,
             pool,
             buffer,
@@ -510,11 +517,12 @@ impl GalleryApp {
                 self.underlay_surface = Some(comp.create_surface(qh, ()));
             }
             if self.overlay_surface.is_none() {
-                let surf = comp.create_surface(qh, ());
-                if let Some(gs) = &self.glass_shell {
-                    self.glass_surface = Some(gs.get_glass_surface(&surf, qh, ()));
-                }
-                self.overlay_surface = Some(surf);
+                self.overlay_surface = Some(comp.create_surface(qh, ()));
+            }
+        }
+        if self.glass_surface.is_none() {
+            if let (Some(gs), Some(surf)) = (&self.glass_shell, &self.overlay_surface) {
+                self.glass_surface = Some(gs.get_glass_surface(surf, qh, ()));
             }
         }
         if let Some(shm) = &self.shm {

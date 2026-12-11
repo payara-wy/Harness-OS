@@ -78,7 +78,6 @@ pub(crate) fn compute_initial_window_logical_size(
 
 struct FrameSlot {
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
     in_flight: vk::Fence,
     cmd_buf: vk::CommandBuffer,
     /// 当前槽位在途 GPU 命令缓冲引用的零拷贝 DMA-BUF 释放令牌：
@@ -95,6 +94,8 @@ struct SwapchainState {
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
+    /// 按 `img_idx` 索引的呈现完成信号量（严格遵守 Vulkan 同步规范，避免 `VUID-vkQueueSubmit-pSignalSemaphores-00067`）
+    render_finished_sems: Vec<vk::Semaphore>,
     images_in_flight: Vec<vk::Fence>,
     cmd_pool: vk::CommandPool,
     frame_slots: Vec<FrameSlot>,
@@ -314,8 +315,8 @@ impl InteractiveApp {
 
             let formats = surface_loader
                 .get_physical_device_surface_formats(phys_dev, surface)
-                .expect("surface formats");
-            let chosen_fmt = formats
+                .unwrap_or_default();
+            let Some(chosen_fmt) = formats
                 .iter()
                 .copied()
                 .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
@@ -325,7 +326,16 @@ impl InteractiveApp {
                         .copied()
                         .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
                 })
-                .unwrap_or(formats[0]);
+                .or_else(|| formats.first().copied())
+            else {
+                eprintln!(
+                    "[harness-compositor] VkSurfaceKHR reported zero supported surface formats; exiting"
+                );
+                surface_loader.destroy_surface(surface, None);
+                instance.destroy_instance(None);
+                event_loop.exit();
+                return;
+            };
 
             // 以探测后的真实窗口物理尺寸创建引擎与 Swapchain（兼容平铺 WM 强制尺寸与 HiDPI）
             let caps = surface_loader
@@ -417,11 +427,15 @@ impl InteractiveApp {
             for cmd_buf in cmd_bufs {
                 frame_slots.push(FrameSlot {
                     image_available: engine.device.create_semaphore(&sem_info, None).unwrap(),
-                    render_finished: engine.device.create_semaphore(&sem_info, None).unwrap(),
                     in_flight: engine.device.create_fence(&fence_info, None).unwrap(),
                     cmd_buf,
                     held_dmabuf_releases: Vec::with_capacity(2),
                 });
+            }
+            let mut render_finished_sems = Vec::with_capacity(images.len());
+            for _ in 0..images.len() {
+                render_finished_sems
+                    .push(engine.device.create_semaphore(&sem_info, None).unwrap());
             }
             let images_in_flight = vec![vk::Fence::null(); images.len()];
 
@@ -458,6 +472,7 @@ impl InteractiveApp {
                 swapchain,
                 images,
                 views,
+                render_finished_sems,
                 images_in_flight,
                 cmd_pool,
                 frame_slots,
@@ -504,6 +519,67 @@ impl InteractiveApp {
             ) else {
                 return false;
             };
+
+            // 预分配与新 Swapchain 图像数匹配的 per-image `render_finished` 信号量
+            let sem_info = vk::SemaphoreCreateInfo::default();
+            let mut fresh_render_done = Vec::with_capacity(built.images.len());
+            for _ in 0..built.images.len() {
+                match engine.device.create_semaphore(&sem_info, None) {
+                    Ok(sem) => fresh_render_done.push(sem),
+                    Err(_) => {
+                        for s in fresh_render_done {
+                            engine.device.destroy_semaphore(s, None);
+                        }
+                        for v in built.views {
+                            engine.device.destroy_image_view(v, None);
+                        }
+                        sc.swapchain_loader.destroy_swapchain(built.swapchain, None);
+                        return false;
+                    }
+                }
+            }
+
+            // 同步重建全部槽位的 `image_available` 二进制信号量与可能失效的 Fence，
+            // 彻底消除“acquire 之后异常早退导致 signaled 信号量残留”的同步违例！
+            let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+            let mut fresh_img_avail = Vec::with_capacity(sc.frame_slots.len());
+            for _ in 0..sc.frame_slots.len() {
+                match engine.device.create_semaphore(&sem_info, None) {
+                    Ok(sem) => fresh_img_avail.push(sem),
+                    Err(_) => {
+                        for s in fresh_img_avail {
+                            engine.device.destroy_semaphore(s, None);
+                        }
+                        for s in fresh_render_done {
+                            engine.device.destroy_semaphore(s, None);
+                        }
+                        for v in built.views {
+                            engine.device.destroy_image_view(v, None);
+                        }
+                        sc.swapchain_loader.destroy_swapchain(built.swapchain, None);
+                        return false;
+                    }
+                }
+            }
+            for (slot, new_sem) in sc.frame_slots.iter_mut().zip(fresh_img_avail) {
+                if slot.image_available != vk::Semaphore::null() {
+                    engine.device.destroy_semaphore(slot.image_available, None);
+                }
+                slot.image_available = new_sem;
+                if slot.in_flight == vk::Fence::null() {
+                    if let Ok(fresh_fence) = engine.device.create_fence(&fence_info, None) {
+                        slot.in_flight = fresh_fence;
+                    }
+                }
+            }
+
+            for sem in sc.render_finished_sems.drain(..) {
+                if sem != vk::Semaphore::null() {
+                    engine.device.destroy_semaphore(sem, None);
+                }
+            }
+            sc.render_finished_sems = fresh_render_done;
+
             for v in sc.views.drain(..) {
                 engine.device.destroy_image_view(v, None);
             }
@@ -516,9 +592,17 @@ impl InteractiveApp {
             sc.images_in_flight = vec![vk::Fence::null(); sc.images.len()];
             sc.needs_recreate = false;
 
-            // 同步执行零重编管线动态缩放，使引擎背景/Mip金字塔与 Swapchain 始终保持 1:1 原生物理分辨率
+            // 同步执行零重编管线动态缩放，使引擎背景/Mip金字塔与 Swapchain 始终保持 1:1 原生物理分辨率；
+            // 若显存不足导致 resize 失败，优雅保留上一有效引擎尺寸并由自适应视口继续缩放呈现。
             if engine.width != built.extent.width || engine.height != built.extent.height {
-                engine.resize(built.extent.width, built.extent.height, self.atmosphere);
+                if let Err(err) =
+                    engine.resize(built.extent.width, built.extent.height, self.atmosphere)
+                {
+                    eprintln!(
+                        "[harness-compositor] warning: engine resize to {}x{} failed ({err}); continuing with adaptive viewport scaling",
+                        built.extent.width, built.extent.height
+                    );
+                }
             }
             built.extent
         };
@@ -568,12 +652,11 @@ impl InteractiveApp {
         let slot_idx = sc.current_slot;
         let slot_in_flight = sc.frame_slots[slot_idx].in_flight;
         let slot_img_avail = sc.frame_slots[slot_idx].image_available;
-        let slot_render_done = sc.frame_slots[slot_idx].render_finished;
         let slot_cmd = sc.frame_slots[slot_idx].cmd_buf;
 
         let mut trigger_recreate = false;
         unsafe {
-            if slot_in_flight == vk::Fence::null() {
+            if slot_in_flight == vk::Fence::null() || slot_img_avail == vk::Semaphore::null() {
                 sc.needs_recreate = true;
                 return;
             }
@@ -604,6 +687,11 @@ impl InteractiveApp {
                 trigger_recreate = true;
             }
             let img_i = img_idx as usize;
+            if img_i >= sc.images.len() || img_i >= sc.render_finished_sems.len() {
+                sc.needs_recreate = true;
+                return;
+            }
+            let img_render_done = sc.render_finished_sems[img_i];
             // 若该 Swapchain 图像仍被更早槽位引用，先等待其 Fence（标准三缓冲防冲突）
             if sc.images_in_flight[img_i] != vk::Fence::null()
                 && sc.images_in_flight[img_i] != slot_in_flight
@@ -618,6 +706,7 @@ impl InteractiveApp {
                 .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())
                 .is_err()
             {
+                // acquire_next_image 已触发 slot_img_avail，设置 needs_recreate 确保下帧在 device_wait_idle 后重建全部信号量
                 sc.needs_recreate = true;
                 return;
             }
@@ -754,7 +843,7 @@ impl InteractiveApp {
             } else {
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             }];
-            let signal_sems = [slot_render_done];
+            let signal_sems = [img_render_done];
             let cmds = [slot_cmd];
             let submit = [vk::SubmitInfo::default()
                 .wait_semaphores(&wait_sems)
@@ -766,7 +855,8 @@ impl InteractiveApp {
                 .queue_submit(engine.queue, &submit, slot_in_flight)
                 .is_err()
             {
-                // queue_submit 失败时 slot_in_flight 已处于 Unsignaled：立即销毁并重建 Signaled Fence，防止下次轮转死锁
+                // queue_submit 失败时 slot_in_flight 已处于 Unsignaled：立即销毁并重建 Signaled Fence，
+                // 并标记 needs_recreate 使下帧同步重建全部 image_available/render_finished 信号量
                 engine.device.destroy_fence(slot_in_flight, None);
                 sc.frame_slots[slot_idx].in_flight = vk::Fence::null();
                 if let Ok(fresh_fence) = engine.device.create_fence(
@@ -1035,12 +1125,18 @@ impl Drop for InteractiveApp {
             unsafe {
                 let _ = engine.device.device_wait_idle();
                 engine.device.destroy_command_pool(sc.cmd_pool, None);
+                for sem in sc.render_finished_sems {
+                    if sem != vk::Semaphore::null() {
+                        engine.device.destroy_semaphore(sem, None);
+                    }
+                }
                 for slot in sc.frame_slots {
                     if slot.in_flight != vk::Fence::null() {
                         engine.device.destroy_fence(slot.in_flight, None);
                     }
-                    engine.device.destroy_semaphore(slot.render_finished, None);
-                    engine.device.destroy_semaphore(slot.image_available, None);
+                    if slot.image_available != vk::Semaphore::null() {
+                        engine.device.destroy_semaphore(slot.image_available, None);
+                    }
                 }
                 for v in sc.views {
                     engine.device.destroy_image_view(v, None);

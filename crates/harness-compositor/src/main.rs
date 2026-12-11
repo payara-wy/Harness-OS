@@ -85,7 +85,17 @@ fn main() {
     let mut socket_name = String::from("wayland-glass-0");
     let mut runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/liquid-glass-wayland"));
+        .unwrap_or_else(|_| {
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/tmp/liquid-glass-wayland-{uid}"))
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir().join("liquid-glass-wayland")
+            }
+        });
     let mut explicit_width: Option<u32> = None;
     let mut explicit_height: Option<u32> = None;
     let mut fullscreen = false;
@@ -403,7 +413,9 @@ fn main() {
             let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while wl_server.state.latest_frame.is_none() && Instant::now() < deadline {
-                wl_server.poll_once().expect("poll wayland server");
+                if let Err(err) = wl_server.poll_once() {
+                    eprintln!("[harness-compositor] warning: Wayland poll_once error: {err}");
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
 
@@ -510,7 +522,9 @@ fn main() {
             let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while wl_server.state.latest_frame.is_none() && Instant::now() < deadline {
-                wl_server.poll_once().expect("poll wayland server");
+                if let Err(err) = wl_server.poll_once() {
+                    eprintln!("[harness-compositor] warning: Wayland poll_once error: {err}");
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             let frame = wl_server.state.latest_frame.clone().expect(
@@ -660,7 +674,9 @@ fn main() {
             let mut child = child;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while wl_server.state.latest_frame.is_none() && Instant::now() < deadline {
-                wl_server.poll_once().expect("poll wayland server");
+                if let Err(err) = wl_server.poll_once() {
+                    eprintln!("[harness-compositor] warning: Wayland poll_once error: {err}");
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             let frame = wl_server.state.latest_frame.clone().expect(
@@ -792,7 +808,11 @@ fn main() {
             println!("设置 XDG_RUNTIME_DIR={} WAYLAND_DISPLAY={} 运行 Wayland 客户端。", runtime_dir.display(), socket_name);
             let _child = child;
             loop {
-                wl_server.poll_once().expect("poll wayland server");
+                if let Err(err) = wl_server.poll_once() {
+                    eprintln!("[harness-compositor] warning: Wayland daemon poll_once error (continuing): {err}");
+                    std::thread::sleep(Duration::from_millis(16));
+                    continue;
+                }
                 if wl_server.state.latest_frame.is_some() {
                     wl_server.state.notify_frame_presented();
                     let _ = wl_server.display.flush_clients();
@@ -887,7 +907,9 @@ fn run_e2e_sweep_animation_verification(
         for k in 0..frames {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             loop {
-                wl.poll_once().expect("poll wayland server");
+                if let Err(err) = wl.poll_once() {
+                    eprintln!("[harness-compositor] warning: sweep verify poll_once error: {err}");
+                }
                 if let Some(f) = &wl.state.latest_frame {
                     if f.commit_seq > last_seq {
                         last_seq = f.commit_seq;

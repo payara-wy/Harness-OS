@@ -1,9 +1,29 @@
 #!/usr/bin/env bash
 # Install official Apple SF Pro fonts locally into ~/.local/share/fonts/SFPro
 # For personal, non-commercial use only (downloads directly from Apple Developer Resources).
-# Optional integrity pin:
+# Security (fail-closed by default):
 #   SF_PRO_DMG_SHA256="<expected-sha256>" ./scripts/install-sf-pro.sh
+#   # Or explicitly opt out of checksum verification:
+#   ./scripts/install-sf-pro.sh --allow-unverified
 set -euo pipefail
+
+ALLOW_UNVERIFIED=0
+for arg in "$@"; do
+  case "${arg}" in
+    --allow-unverified)
+      ALLOW_UNVERIFIED=1
+      ;;
+    -h|--help)
+      echo "Usage: SF_PRO_DMG_SHA256=<sha256> $0"
+      echo "   or: $0 --allow-unverified"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument '${arg}'. Use --allow-unverified or set SF_PRO_DMG_SHA256." >&2
+      exit 2
+      ;;
+  esac
+done
 
 DEST="${HOME}/.local/share/fonts/SFPro"
 DMG_URL="https://devimages-cdn.apple.com/design/resources/download/SF-Pro.dmg"
@@ -43,8 +63,17 @@ if [ -n "${EXPECTED_SHA256}" ]; then
     exit 1
   fi
   echo "==> SHA-256 verification passed."
+elif [ "${ALLOW_UNVERIFIED}" -eq 1 ]; then
+  echo "WARNING: --allow-unverified specified; proceeding without SHA-256 pinning." >&2
 else
-  echo "NOTE: Set SF_PRO_DMG_SHA256=<hash> to enforce strict checksum verification."
+  echo "ERROR: Refusing to extract unverified remote DMG (fail-closed)." >&2
+  if [ -n "${ACTUAL_SHA256}" ]; then
+    echo "  Verify the downloaded hash above, then re-run with:" >&2
+    echo "    SF_PRO_DMG_SHA256=${ACTUAL_SHA256} $0" >&2
+  fi
+  echo "  Or bypass explicitly with:" >&2
+  echo "    $0 --allow-unverified" >&2
+  exit 1
 fi
 
 echo "==> Extracting SF Pro Text, Display & Rounded weights..."

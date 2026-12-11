@@ -24,9 +24,78 @@ pub struct VulkanPipelineCache {
     pub loaded_bytes: usize,
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const LINUX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const LINUX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(not(target_os = "linux"))]
+const LINUX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(unix)]
+fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(self_uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != self_uid {
+        return Vec::new();
+    }
+    if meta.len() == 0 || (meta.len() as usize) > MAX_CACHE_READ_BYTES {
+        return Vec::new();
+    }
+    // O_NOFOLLOW（按架构区分 x86_64=0o400000 / aarch64=0o100000）防止 TOCTOU 符号链接替换
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(LINUX_O_NOFOLLOW)
+        .open(path)
+    else {
+        return Vec::new();
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !fmeta.is_file()
+        || fmeta.uid() != self_uid
+        || fmeta.len() == 0
+        || (fmeta.len() as usize) > MAX_CACHE_READ_BYTES
+    {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    if file.take((MAX_CACHE_READ_BYTES + 1) as u64).read_to_end(&mut buf).is_err()
+        || buf.len() > MAX_CACHE_READ_BYTES
+    {
+        return Vec::new();
+    }
+    buf
+}
+
+#[cfg(not(unix))]
+fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 && (meta.len() as usize) <= MAX_CACHE_READ_BYTES => {
+            std::fs::read(path).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
 impl VulkanPipelineCache {
     /// 创建或从磁盘加载持久化 `VkPipelineCache`。
-    /// 若磁盘文件损坏或来自旧驱动版本，Vulkan 驱动会自动忽略并重新生成，绝不崩溃。
+    /// 仅加载当前 UID 拥有且非符号链接的常规缓存文件；若损坏或来自旧驱动版本，Vulkan 驱动会自动忽略并重建。
     ///
     /// # Safety
     /// 调用方必须确保 `device` 在整个 `VulkanPipelineCache` 生命周期内有效。
@@ -35,12 +104,7 @@ impl VulkanPipelineCache {
         path: Option<PathBuf>,
     ) -> Result<Self, vk::Result> {
         let initial_data: Vec<u8> = match path.as_ref() {
-            Some(p) => match std::fs::metadata(p) {
-                Ok(meta) if meta.len() > 0 && (meta.len() as usize) <= MAX_CACHE_READ_BYTES => {
-                    std::fs::read(p).unwrap_or_default()
-                }
-                _ => Vec::new(),
-            },
+            Some(p) => read_trusted_cache_file(p),
             None => Vec::new(),
         };
         let loaded_bytes = initial_data.len();
@@ -60,8 +124,10 @@ impl VulkanPipelineCache {
         })
     }
 
-    /// 原子化将最新管线缓存落盘（写入同目录唯一临时文件后 `rename`，防多线程/多进程竞争与掉电损坏；只读文件系统静默跳过）。
+    /// 原子化将最新管线缓存落盘（使用 `create_new(true)` + `0o600` 创建同目录唯一临时文件后 `rename`，
+    /// 杜绝符号链接覆盖与多线程竞争；只读文件系统静默跳过）。
     pub fn save(&self) -> usize {
+        use std::io::Write;
         let Some(ref path) = self.path else {
             return 0;
         };
@@ -81,7 +147,18 @@ impl VulkanPipelineCache {
             }
         }
         let tmp = unique_tmp_cache_path(path);
-        if std::fs::write(&tmp, &bytes).is_ok() {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_ok = opts
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok();
+        if write_ok {
             if std::fs::rename(&tmp, path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
                 return 0;
@@ -131,5 +208,31 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 16 * 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipeline_cache_rejects_symlink_and_loads_regular_owned_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lg-pcache-sec-test-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let real = dir.join("real.vkcache");
+        let link = dir.join("link.vkcache");
+        std::fs::write(&real, b"TESTCACHEBYTES").expect("write real cache");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+
+        assert_eq!(
+            read_trusted_cache_file(&real),
+            b"TESTCACHEBYTES",
+            "regular owner-owned cache file must load"
+        );
+        assert!(
+            read_trusted_cache_file(&link).is_empty(),
+            "symlink cache path must be rejected against poisoning"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

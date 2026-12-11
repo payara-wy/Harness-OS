@@ -334,69 +334,130 @@ pub struct GlassInstance {
 
 const _: () = assert!(std::mem::size_of::<GlassInstance>() == 256);
 
+#[inline]
+fn sanitize_f32(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+impl SweepWaveParams {
+    /// 消毒来自不可信 Wayland 客户端的色波参数（过滤 NaN/Inf 并限定合理物理区间）
+    pub fn sanitized(self) -> Self {
+        Self {
+            active: self.active,
+            origin_mode: self.origin_mode.min(5),
+            origin_px: [
+                sanitize_f32(self.origin_px[0], -32768.0, 32768.0, 0.0),
+                sanitize_f32(self.origin_px[1], -32768.0, 32768.0, 0.0),
+            ],
+            progress: sanitize_f32(self.progress, 0.0, 2.0, 0.0),
+            lean: sanitize_f32(self.lean, -2.0, 2.0, 0.0),
+            colors: self.colors.map(|c| {
+                [
+                    sanitize_f32(c[0], 0.0, 1.0, 0.0),
+                    sanitize_f32(c[1], 0.0, 1.0, 0.0),
+                    sanitize_f32(c[2], 0.0, 1.0, 0.0),
+                    sanitize_f32(c[3], 0.0, 1.0, 0.0),
+                ]
+            }),
+        }
+    }
+}
+
 impl GlassInstance {
     pub fn from_rect_and_style(rect: [f32; 4], style: GlassStyle) -> Self {
         let mode = match style.material {
             GlassMaterial::Clear => 0.0,
             GlassMaterial::Tinted => 1.0,
         };
+        let safe_rect = [
+            sanitize_f32(rect[0], -32768.0, 32768.0, 0.0),
+            sanitize_f32(rect[1], -32768.0, 32768.0, 0.0),
+            sanitize_f32(rect[2], 0.0, 16384.0, 0.0),
+            sanitize_f32(rect[3], 0.0, 16384.0, 0.0),
+        ];
         // 若调用方仅修改了 corner_radius 而未更新 corner_radii，自动同步
-        let radii = if style.corner_radii == [20.0; 4] && (style.corner_radius - 20.0).abs() > 1e-4 {
-            [style.corner_radius; 4]
-        } else {
-            style.corner_radii
-        };
-        let drops = style
-            .droplets
-            .map(|d| [d.dx, d.dy, d.radius, d.melt_k]);
+        let raw_radii =
+            if style.corner_radii == [20.0; 4] && (style.corner_radius - 20.0).abs() > 1e-4 {
+                [style.corner_radius; 4]
+            } else {
+                style.corner_radii
+            };
+        let radii = raw_radii.map(|r| sanitize_f32(r, 0.0, 4096.0, 0.0));
+        let drops = style.droplets.map(|d| {
+            [
+                sanitize_f32(d.dx, -4096.0, 4096.0, 0.0),
+                sanitize_f32(d.dy, -4096.0, 4096.0, 0.0),
+                sanitize_f32(d.radius, 0.0, 256.0, 0.0),
+                sanitize_f32(d.melt_k, 0.0, 256.0, 0.0),
+            ]
+        });
         Self {
-            rect,
+            rect: safe_rect,
             radii,
             params: [
-                style.blur_lod,
-                style.blur_edge,
-                style.refraction_px,
-                style.magnification,
+                sanitize_f32(style.blur_lod, 0.0, 16.0, 0.0),
+                sanitize_f32(style.blur_edge, 0.0, 16.0, 0.0),
+                sanitize_f32(style.refraction_px, 0.0, 256.0, 0.0),
+                sanitize_f32(style.magnification, 0.0, 4.0, 0.0),
             ],
-            tint: style.tint,
+            tint: [
+                sanitize_f32(style.tint[0], 0.0, 1.0, 1.0),
+                sanitize_f32(style.tint[1], 0.0, 1.0, 1.0),
+                sanitize_f32(style.tint[2], 0.0, 1.0, 1.0),
+                sanitize_f32(style.tint[3], 0.0, 1.0, 0.0),
+            ],
             extra: [
-                style.saturation,
-                style.luminance_roll_off,
-                style.shadow_bleed_px,
-                style.shadow_alpha,
+                sanitize_f32(style.saturation, 0.0, 4.0, 1.0),
+                sanitize_f32(style.luminance_roll_off, 0.0, 4.0, 0.0),
+                sanitize_f32(style.shadow_bleed_px, 0.0, 256.0, 0.0),
+                sanitize_f32(style.shadow_alpha, 0.0, 1.0, 0.0),
             ],
             optics: [
                 mode,
-                style.dispersion,
-                style.bevel_ratio,
-                style.press_amount,
+                sanitize_f32(style.dispersion, 0.0, 2.0, 0.0),
+                sanitize_f32(style.bevel_ratio, 0.0, 1.0, 0.42),
+                sanitize_f32(style.press_amount, 0.0, 1.0, 0.0),
             ],
             surface_fx: [
-                style.frost_amount,
-                style.inner_shading,
-                style.rim_intensity,
-                style.caustic_strength,
+                sanitize_f32(style.frost_amount, 0.0, 1.0, 0.0),
+                sanitize_f32(style.inner_shading, 0.0, 4.0, 1.0),
+                sanitize_f32(style.rim_intensity, 0.0, 4.0, 0.58),
+                sanitize_f32(style.caustic_strength, 0.0, 4.0, 0.085),
             ],
-            light: style.press_light,
+            light: [
+                sanitize_f32(style.press_light[0], -4096.0, 4096.0, 0.0),
+                sanitize_f32(style.press_light[1], -4096.0, 4096.0, 0.0),
+                sanitize_f32(style.press_light[2], 0.0, 1024.0, 0.0),
+                sanitize_f32(style.press_light[3], 0.0, 4.0, 0.0),
+            ],
             blob_rect: [
-                style.blob.dx,
-                style.blob.dy,
-                style.blob.width * 0.5,
-                style.blob.height * 0.5,
+                sanitize_f32(style.blob.dx, -4096.0, 4096.0, 0.0),
+                sanitize_f32(style.blob.dy, -4096.0, 4096.0, 0.0),
+                sanitize_f32(style.blob.width, 0.0, 8192.0, 0.0) * 0.5,
+                sanitize_f32(style.blob.height, 0.0, 8192.0, 0.0) * 0.5,
             ],
             blob_params: [
-                style.blob.radius,
-                style.blob.melt_k,
-                style.blob.neck_x,
-                style.blob.neck_width,
+                sanitize_f32(style.blob.radius, 0.0, 4096.0, 0.0),
+                sanitize_f32(style.blob.melt_k, 0.0, 256.0, 0.0),
+                sanitize_f32(style.blob.neck_x, -4096.0, 4096.0, 0.0),
+                sanitize_f32(style.blob.neck_width, 0.0, 4096.0, 0.0),
             ],
             drops,
-            outline_rgba: style.outline_rgba,
+            outline_rgba: [
+                sanitize_f32(style.outline_rgba[0], 0.0, 1.0, 1.0),
+                sanitize_f32(style.outline_rgba[1], 0.0, 1.0, 1.0),
+                sanitize_f32(style.outline_rgba[2], 0.0, 1.0, 1.0),
+                sanitize_f32(style.outline_rgba[3], 0.0, 1.0, 0.0),
+            ],
             misc: [
-                style.outline_width_px,
-                style.stretch[0].max(0.2),
-                style.stretch[1].max(0.2),
-                style.glow_amount,
+                sanitize_f32(style.outline_width_px, 0.0, 32.0, 0.0),
+                sanitize_f32(style.stretch[0], 0.25, 4.0, 1.0),
+                sanitize_f32(style.stretch[1], 0.25, 4.0, 1.0),
+                sanitize_f32(style.glow_amount, 0.0, 4.0, 0.0),
             ],
         }
     }

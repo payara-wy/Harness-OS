@@ -120,15 +120,71 @@ impl Drop for ImportedDmaBufImage {
     }
 }
 
-/// 检测 FD 是否为 Linux 内核真实 `dma_buf` 句柄（`/proc/self/fd/<fd>` 指向 `anon_inode:dmabuf` 或 `dmabuf:`）。
-/// - 真机 GPU（GBM / DRM / Vulkan `DMA_BUF_EXT` / `/dev/udmabuf`）恒返回 `true` → 严格走 `DMA_BUF_EXT`。
-/// - 无 `/dev/udmabuf` 容器的 `llvmpipe` `OPAQUE_FD` 导出的是 `/memfd:...`（内含驱动私有 4096B 头）→ 返回 `false`，
-///   必须优先走 `OPAQUE_FD` 导入才能与导出端字节布局 1:1 对齐！
+/// 局部 RAII 清理守卫：防止 `import_external_fd_with_type` 与 `export_bgra_with_handle_type`
+/// 在任一 `?` 提前返回路径（如 `try_clone()` EMFILE、布局越界或映射失败）泄漏 `vk::Image` / `vk::DeviceMemory` / `vk::ImageView`。
+struct VkImageMemGuard<'a> {
+    device: &'a ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
+
+impl<'a> VkImageMemGuard<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Self {
+            device,
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+        }
+    }
+}
+
+impl Drop for VkImageMemGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if self.view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.view, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+/// Linux 内核 `include/uapi/linux/magic.h` 常量：`DMA_BUF_MAGIC` 与 `TMPFS_MAGIC`
+const LINUX_DMA_BUF_MAGIC: i64 = 0x444d_4142;
+const LINUX_TMPFS_MAGIC: i64 = 0x0102_1994;
+
+/// 检测 FD 是否为 Linux 内核真实 `dma_buf` 句柄：
+/// - 优先通过 `fstatfs(fd)` 校验文件系统魔数：`DMA_BUF_MAGIC` (0x444d4142) 必为真实内核 dma-buf，
+///   `TMPFS_MAGIC` (`memfd_create` / `/dev/shm`) 必返回 `false`（彻底防御 `memfd_create("dmabuf", 0)` 伪造绕过！）；
+/// - 兜底严格匹配 `/proc/self/fd/<fd>` 目标为 `anon_inode:dmabuf` 或 `dmabuf:` 前缀。
 fn is_kernel_dmabuf_fd(fd: &OwnedFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) } == 0 {
+            let ftype = st.f_type as i64;
+            if ftype == LINUX_DMA_BUF_MAGIC {
+                return true;
+            }
+            if ftype == LINUX_TMPFS_MAGIC {
+                return false;
+            }
+        }
+    }
     let link_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
     match std::fs::read_link(&link_path) {
-        Ok(target) => target.to_string_lossy().contains("dmabuf"),
-        Err(_) => true,
+        Ok(target) => {
+            let s = target.to_string_lossy();
+            s == "anon_inode:dmabuf" || s.starts_with("dmabuf:")
+        }
+        Err(_) => false,
     }
 }
 
@@ -263,7 +319,30 @@ unsafe fn import_external_fd_with_type(
         img_info = img_info.push_next(&mut drm_mod_info);
     }
 
+    let mut guard = VkImageMemGuard::new(device);
     let image = device.create_image(&img_info, None)?;
+    guard.image = image;
+
+    // 当未走显式 DRM Modifier 扩展（退化为 LINEAR 图像）时，严格核验客户端平面 offset/stride
+    // 与 Vulkan 驱动实际线性布局一致，防止非零偏移或行对齐填充导致错位/越界采样。
+    if !use_explicit_mod {
+        let driver_layout = device.get_image_subresource_layout(
+            image,
+            vk::ImageSubresource {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                array_layer: 0,
+            },
+        );
+        if (plane0.offset as u64) != driver_layout.offset
+            || (plane0.stride as u64) != driver_layout.row_pitch
+        {
+            return Err(DmaBufImportError::InvalidStride {
+                stride: plane0.stride,
+                min_stride: driver_layout.row_pitch.min(u32::MAX as u64) as u32,
+            });
+        }
+    }
 
     // 复制一份 OwnedFd 供 Vulkan 接管（Vulkan 规范规定 vkAllocateMemory 成功导入 FD 后所有权转移给驱动）
     let dup_fd = dmabuf.planes[0].fd.try_clone()?;
@@ -274,14 +353,7 @@ unsafe fn import_external_fd_with_type(
     let type_bits = if handle_type == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT {
         let ext_mem_fd = ash::khr::external_memory_fd::Device::new(instance, device);
         let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-        if let Err(err) = ext_mem_fd.get_memory_fd_properties(
-            handle_type,
-            dup_fd.as_raw_fd(),
-            &mut fd_props,
-        ) {
-            device.destroy_image(image, None);
-            return Err(DmaBufImportError::Vk(err));
-        }
+        ext_mem_fd.get_memory_fd_properties(handle_type, dup_fd.as_raw_fd(), &mut fd_props)?;
         mem_reqs.memory_type_bits & fd_props.memory_type_bits
     } else {
         mem_reqs.memory_type_bits
@@ -289,7 +361,6 @@ unsafe fn import_external_fd_with_type(
 
     let Some(mem_type) = find_memory_type(&mem_props, type_bits, vk::MemoryPropertyFlags::empty())
     else {
-        device.destroy_image(image, None);
         return Err(DmaBufImportError::NoCompatibleMemoryType);
     };
 
@@ -309,16 +380,12 @@ unsafe fn import_external_fd_with_type(
         Err(err) => {
             // 仅在 allocate_memory 失败时，调用方仍保留 raw_fd 所有权，需安全关闭防泄漏
             drop(OwnedFd::from_raw_fd(raw_fd));
-            device.destroy_image(image, None);
             return Err(DmaBufImportError::Vk(err));
         }
     };
+    guard.memory = memory;
 
-    if let Err(err) = device.bind_image_memory(image, memory, 0) {
-        device.free_memory(memory, None);
-        device.destroy_image(image, None);
-        return Err(DmaBufImportError::Vk(err));
-    }
+    device.bind_image_memory(image, memory, 0)?;
 
     let view_info = vk::ImageViewCreateInfo::default()
         .image(image)
@@ -331,14 +398,9 @@ unsafe fn import_external_fd_with_type(
             base_array_layer: 0,
             layer_count: 1,
         });
-    let view = match device.create_image_view(&view_info, None) {
-        Ok(v) => v,
-        Err(err) => {
-            device.free_memory(memory, None);
-            device.destroy_image(image, None);
-            return Err(DmaBufImportError::Vk(err));
-        }
-    };
+    let view = device.create_image_view(&view_info, None)?;
+    guard.view = view;
+    std::mem::forget(guard);
 
     Ok(ImportedDmaBufImage {
         device: device.clone(),
@@ -441,7 +503,10 @@ unsafe fn export_bgra_with_handle_type(
     bgra_pixels: &[u8],
     handle_type: vk::ExternalMemoryHandleTypeFlags,
 ) -> Result<ExportedVulkanDmaBuf, DmaBufImportError> {
-    if width == 0 || height == 0 || bgra_pixels.len() != (width as usize * height as usize * 4) {
+    let expected_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if width == 0 || height == 0 || expected_bytes != Some(bgra_pixels.len()) {
         return Err(DmaBufImportError::InvalidBuffer(width, height));
     }
 
@@ -463,7 +528,10 @@ unsafe fn export_bgra_with_handle_type(
         .initial_layout(vk::ImageLayout::PREINITIALIZED)
         .push_next(&mut ext_img_info);
 
+    let mut guard = VkImageMemGuard::new(device);
     let image = device.create_image(&img_info, None)?;
+    guard.image = image;
+
     let layout = device.get_image_subresource_layout(
         image,
         vk::ImageSubresource {
@@ -479,7 +547,6 @@ unsafe fn export_bgra_with_handle_type(
         mem_reqs.memory_type_bits,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     ) else {
-        device.destroy_image(image, None);
         return Err(DmaBufImportError::NoCompatibleMemoryType);
     };
 
@@ -490,20 +557,11 @@ unsafe fn export_bgra_with_handle_type(
         .memory_type_index(mem_type)
         .push_next(&mut export_info)
         .push_next(&mut dedicated_info);
-    let memory = match device.allocate_memory(&alloc_info, None) {
-        Ok(m) => m,
-        Err(err) => {
-            device.destroy_image(image, None);
-            return Err(DmaBufImportError::Vk(err));
-        }
-    };
-    if let Err(err) = device.bind_image_memory(image, memory, 0) {
-        device.free_memory(memory, None);
-        device.destroy_image(image, None);
-        return Err(DmaBufImportError::Vk(err));
-    }
+    let memory = device.allocate_memory(&alloc_info, None)?;
+    guard.memory = memory;
+    device.bind_image_memory(image, memory, 0)?;
 
-    // 写入映射显存前严格校验 SubresourceLayout 步长与内存总边界，避免驱动异常布局导致越界写
+    // 写入映射显存前严格校验 SubresourceLayout 步长与内存总边界，避免驱动异常布局导致越界写或 u32 截断
     let row_bytes = (width as usize)
         .checked_mul(4)
         .ok_or(DmaBufImportError::InvalidBuffer(width, height))?;
@@ -513,29 +571,24 @@ unsafe fn export_bgra_with_handle_type(
         .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
     let mem_size = usize::try_from(mem_reqs.size)
         .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
+    let offset_u32 = u32::try_from(layout.offset)
+        .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
+    let stride_u32 = u32::try_from(layout.row_pitch)
+        .map_err(|_| DmaBufImportError::InvalidBuffer(width, height))?;
     let layout_end = (height as usize)
         .checked_sub(1)
         .and_then(|rows| rows.checked_mul(pitch))
         .and_then(|v| base_off.checked_add(v))
         .and_then(|v| v.checked_add(row_bytes));
     if pitch < row_bytes || layout_end.is_none_or(|end| end > mem_size) {
-        device.free_memory(memory, None);
-        device.destroy_image(image, None);
         return Err(DmaBufImportError::InvalidStride {
-            stride: layout.row_pitch.min(u32::MAX as u64) as u32,
+            stride: stride_u32,
             min_stride: row_bytes.min(u32::MAX as usize) as u32,
         });
     }
 
     // 按硬件真实 row_pitch 写入 BGRA8 像素数据
-    let ptr = match device.map_memory(memory, 0, mem_reqs.size, vk::MemoryMapFlags::empty()) {
-        Ok(p) => p as *mut u8,
-        Err(err) => {
-            device.free_memory(memory, None);
-            device.destroy_image(image, None);
-            return Err(DmaBufImportError::Vk(err));
-        }
-    };
+    let ptr = device.map_memory(memory, 0, mem_reqs.size, vk::MemoryMapFlags::empty())? as *mut u8;
     for y in 0..height as usize {
         let src_off = y * row_bytes;
         let dst_off = base_off + y * pitch;
@@ -551,14 +604,8 @@ unsafe fn export_bgra_with_handle_type(
     let get_fd_info = vk::MemoryGetFdInfoKHR::default()
         .memory(memory)
         .handle_type(handle_type);
-    let raw_fd = match ext_mem_fd.get_memory_fd(&get_fd_info) {
-        Ok(fd) => fd,
-        Err(err) => {
-            device.free_memory(memory, None);
-            device.destroy_image(image, None);
-            return Err(DmaBufImportError::Vk(err));
-        }
-    };
+    let raw_fd = ext_mem_fd.get_memory_fd(&get_fd_info)?;
+    std::mem::forget(guard);
 
     Ok(ExportedVulkanDmaBuf {
         device: device.clone(),
@@ -567,8 +614,8 @@ unsafe fn export_bgra_with_handle_type(
         fd: OwnedFd::from_raw_fd(raw_fd),
         width,
         height,
-        offset: layout.offset as u32,
-        stride: layout.row_pitch as u32,
+        offset: offset_u32,
+        stride: stride_u32,
         format: DRM_FORMAT_ARGB8888,
         modifier: DRM_FORMAT_MOD_LINEAR,
         handle_type,
@@ -699,6 +746,17 @@ mod tests {
                 }
             ),
             "expected InvalidStride {{ stride: 128, min_stride: 256 }}, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn memfd_named_dmabuf_cannot_spoof_kernel_dmabuf_detection() {
+        let raw = unsafe { libc::memfd_create(c"dmabuf".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw >= 0, "memfd_create failed");
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert!(
+            !is_kernel_dmabuf_fd(&fd),
+            "memfd_create(\"dmabuf\") must NEVER pass is_kernel_dmabuf_fd"
         );
     }
 }
