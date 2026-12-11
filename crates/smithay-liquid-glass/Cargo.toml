@@ -9,6 +9,7 @@ description = "Unified Vulkan 1.3 single-backdrop liquid glass renderer for Smit
 [dependencies]
 ash = "0.38"
 bytemuck = { version = "1.16", features = ["derive"] }
+libc.workspace = true
 thiserror = "1.0"
 # 接入 Smithay 协议与日志时按需启用：
 # tracing = "0.1"

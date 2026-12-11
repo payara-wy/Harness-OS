@@ -9,7 +9,9 @@ pub mod wave_renderer;
 
 pub use element::{expanded_glass_damage, LiquidGlassBatchElement, PhysicalRect};
 pub use glass_renderer::{GlassRendererConfig, GlassRendererError, LiquidGlassRenderer};
-pub use mip_pyramid::{propagate_mip_dirty_rect, BackdropMipPyramid, MipPyramidError};
+pub use mip_pyramid::{
+    propagate_mip_dirty_rect, BackdropMipPyramid, MipPyramidError, StagedMipPyramidResize,
+};
 pub use pipeline_cache::VulkanPipelineCache;
 pub use protocol::{GlassSurfaceState, PendingGlassPanel, MAX_PENDING_GLASS_PANELS};
 pub use runtime_config::{

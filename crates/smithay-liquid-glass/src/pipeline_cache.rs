@@ -24,29 +24,12 @@ pub struct VulkanPipelineCache {
     pub loaded_bytes: usize,
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const LINUX_O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o400000;
-#[cfg(not(target_os = "linux"))]
-const LINUX_O_NOFOLLOW: i32 = 0;
-
 #[cfg(unix)]
 fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let Ok(self_uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
-        return Vec::new();
-    };
+    let self_uid = unsafe { libc::geteuid() };
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Vec::new();
     };
@@ -56,10 +39,10 @@ fn read_trusted_cache_file(path: &Path) -> Vec<u8> {
     if meta.len() == 0 || (meta.len() as usize) > MAX_CACHE_READ_BYTES {
         return Vec::new();
     }
-    // O_NOFOLLOW（按架构区分 x86_64=0o400000 / aarch64=0o100000）防止 TOCTOU 符号链接替换
+    // 使用跨架构精确的 libc::O_NOFOLLOW 防止打开瞬间符号链接替换（兼容 x86_64/aarch64/arm/powerpc/mips/sparc/riscv）
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(LINUX_O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     else {
         return Vec::new();
@@ -124,8 +107,10 @@ impl VulkanPipelineCache {
         })
     }
 
-    /// 原子化将最新管线缓存落盘（使用 `create_new(true)` + `0o600` 创建同目录唯一临时文件后 `rename`，
-    /// 杜绝符号链接覆盖与多线程竞争；只读文件系统静默跳过）。
+    /// 原子化将最新管线缓存落盘：
+    /// 1. 落盘前通过 FD 级 `O_DIRECTORY | O_NOFOLLOW` + `fstat` 复核父目录非符号链接且归属当前 UID；
+    /// 2. 使用 `create_new(true)` + `0o600` 创建同目录唯一临时文件后 `rename`，杜绝符号链接覆盖与多线程竞争；
+    /// 3. 只读文件系统或不受信目录静默跳过，绝不 Panic。
     pub fn save(&self) -> usize {
         use std::io::Write;
         let Some(ref path) = self.path else {
@@ -142,8 +127,22 @@ impl VulkanPipelineCache {
             return bytes.len();
         }
         if let Some(parent) = path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
-                return 0;
+            if !parent.as_os_str().is_empty() {
+                #[cfg(unix)]
+                {
+                    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return 0;
+                        }
+                    }
+                }
+                if std::fs::create_dir_all(parent).is_err() {
+                    return 0;
+                }
+                let tighten = parent.starts_with("/tmp") || parent.starts_with("/var/tmp");
+                if crate::runtime_config::verify_and_tighten_private_dir(parent, tighten).is_err() {
+                    return 0;
+                }
             }
         }
         let tmp = unique_tmp_cache_path(path);
@@ -234,5 +233,39 @@ mod tests {
             "symlink cache path must be rejected against poisoning"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_pinned_private_dir_verification_rejects_symlinks_and_tightens_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "lg-dir-pin-test-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        std::fs::create_dir_all(&real_dir).expect("mkdir real");
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set 0755");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+
+        assert!(
+            crate::runtime_config::verify_and_tighten_private_dir(&link_dir, true).is_err(),
+            "symlink directory must be rejected by O_NOFOLLOW"
+        );
+        assert!(
+            crate::runtime_config::verify_and_tighten_private_dir(&real_dir, true).is_ok(),
+            "owner-owned real directory must pass verification"
+        );
+        let mode = std::fs::metadata(&real_dir)
+            .expect("stat real_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "FD-pinned fchmod must tighten directory to 0700");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

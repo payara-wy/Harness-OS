@@ -41,6 +41,7 @@ use crate::pages::{
 };
 
 const MAX_PENDING_SLOT_DAMAGE: usize = 16;
+const MAX_CLIENT_DIM: u32 = 8_192;
 
 /// 每个 `wl_buffer` 专属的释放信号标志：
 /// 即使窗口重建销毁旧 `DoubleShmPool`，旧缓冲延迟到达的 `wl_buffer.release` 也仅更新旧标志，绝不误改新槽位状态。
@@ -64,19 +65,35 @@ impl Drop for ShmSlot {
 }
 
 impl ShmSlot {
-    fn create(shm: &wl_shm::WlShm, width: u32, height: u32, qh: &QueueHandle<GalleryApp>) -> Self {
+    fn create(
+        shm: &wl_shm::WlShm,
+        width: u32,
+        height: u32,
+        qh: &QueueHandle<GalleryApp>,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 || width > MAX_CLIENT_DIM || height > MAX_CLIENT_DIM {
+            return Err(format!(
+                "invalid wl_shm dimensions {width}x{height} (limit 1..={MAX_CLIENT_DIM})"
+            ));
+        }
         let stride_u32 = width
             .checked_mul(4)
-            .expect("wl_shm stride overflow for width * 4");
-        let stride = i32::try_from(stride_u32).expect("wl_shm stride exceeds i32::MAX");
+            .ok_or_else(|| "wl_shm stride overflow for width * 4".to_string())?;
+        let stride = i32::try_from(stride_u32)
+            .map_err(|_| "wl_shm stride exceeds i32::MAX".to_string())?;
         let size = (stride_u32 as usize)
             .checked_mul(height as usize)
-            .expect("wl_shm pool byte size overflow");
-        let pool_size_i32 = i32::try_from(size).expect("wl_shm pool size exceeds i32::MAX");
+            .ok_or_else(|| "wl_shm pool byte size overflow".to_string())?;
+        let pool_size_i32 = i32::try_from(size)
+            .map_err(|_| "wl_shm pool size exceeds i32::MAX".to_string())?;
         // 使用立即 unlink 的匿名临时文件（在 /tmp 中不留可见路径）
-        let file = tempfile::tempfile().expect("create anonymous wl_shm backing file");
-        file.set_len(size as u64).expect("set shm len");
-        let mmap = unsafe { MmapMut::map_mut(&file).expect("mmap shm") };
+        let file =
+            tempfile::tempfile().map_err(|e| format!("create anonymous wl_shm file failed: {e}"))?;
+        file.set_len(size as u64)
+            .map_err(|e| format!("set wl_shm backing length failed: {e}"))?;
+        let mmap = unsafe {
+            MmapMut::map_mut(&file).map_err(|e| format!("mmap wl_shm backing file failed: {e}"))?
+        };
         let pool = shm.create_pool(file.as_fd(), pool_size_i32, qh, ());
         let busy = Arc::new(AtomicBool::new(false));
         let buffer = pool.create_buffer(
@@ -88,7 +105,7 @@ impl ShmSlot {
             qh,
             ShmBufferReleaseFlag(Arc::clone(&busy)),
         );
-        Self {
+        Ok(Self {
             _file: file,
             mmap,
             pool,
@@ -96,7 +113,7 @@ impl ShmSlot {
             busy,
             width,
             height,
-        }
+        })
     }
 }
 
@@ -271,19 +288,24 @@ struct DoubleShmPool {
 }
 
 impl DoubleShmPool {
-    fn create(shm: &wl_shm::WlShm, width: u32, height: u32, qh: &QueueHandle<GalleryApp>) -> Self {
-        let s0 = ShmSlot::create(shm, width, height, qh);
-        let s1 = ShmSlot::create(shm, width, height, qh);
+    fn create(
+        shm: &wl_shm::WlShm,
+        width: u32,
+        height: u32,
+        qh: &QueueHandle<GalleryApp>,
+    ) -> Result<Self, String> {
+        let s0 = ShmSlot::create(shm, width, height, qh)?;
+        let s1 = ShmSlot::create(shm, width, height, qh)?;
         let scheduler = DoubleSlotScheduler::new(
             Arc::clone(&s0.busy),
             Arc::clone(&s1.busy),
             width,
             height,
         );
-        Self {
+        Ok(Self {
             slots: [s0, s1],
             scheduler,
-        }
+        })
     }
 
     fn matches_size(&self, width: u32, height: u32) -> bool {
@@ -432,20 +454,26 @@ impl GalleryApp {
         }
     }
 
-    /// 原子应用 `wl_output` 物理分辨率与 HiDPI 缩放因子，推算逻辑视口尺寸并触发响应流式重排
+    /// 原子应用 `wl_output` 物理分辨率与 HiDPI 缩放因子，推算逻辑视口尺寸（上下限严格钳制至 `MAX_CLIENT_DIM`）并触发响应流式重排
     fn apply_output_geometry(&mut self) {
         let scale = self
             .pending_output_scale
             .take()
             .unwrap_or(self.output_scale)
-            .max(1);
+            .clamp(1, 8);
         let (logical_w, logical_h) = if let Some((phys_w, phys_h)) = self.pending_output_mode.take()
         {
-            ((phys_w / scale).max(640), (phys_h / scale).max(480))
+            (
+                (phys_w / scale).clamp(640, MAX_CLIENT_DIM),
+                (phys_h / scale).clamp(480, MAX_CLIENT_DIM),
+            )
         } else if scale != self.output_scale {
             let old_phys_w = self.width.saturating_mul(self.output_scale);
             let old_phys_h = self.height.saturating_mul(self.output_scale);
-            ((old_phys_w / scale).max(640), (old_phys_h / scale).max(480))
+            (
+                (old_phys_w / scale).clamp(640, MAX_CLIENT_DIM),
+                (old_phys_h / scale).clamp(480, MAX_CLIENT_DIM),
+            )
         } else {
             return;
         };
@@ -532,7 +560,15 @@ impl GalleryApp {
                 .map(|p| !p.matches_size(self.width, self.height))
                 .unwrap_or(true);
             if need_u {
-                self.underlay_shm = Some(DoubleShmPool::create(shm, self.width, self.height, qh));
+                match DoubleShmPool::create(shm, self.width, self.height, qh) {
+                    Ok(pool) => self.underlay_shm = Some(pool),
+                    Err(err) => {
+                        eprintln!(
+                            "[harness-glass-gallery] warning: allocate underlay wl_shm ({}x{}) failed: {err}",
+                            self.width, self.height
+                        );
+                    }
+                }
             }
             let need_o = self
                 .overlay_shm
@@ -540,7 +576,15 @@ impl GalleryApp {
                 .map(|p| !p.matches_size(self.width, self.height))
                 .unwrap_or(true);
             if need_o {
-                self.overlay_shm = Some(DoubleShmPool::create(shm, self.width, self.height, qh));
+                match DoubleShmPool::create(shm, self.width, self.height, qh) {
+                    Ok(pool) => self.overlay_shm = Some(pool),
+                    Err(err) => {
+                        eprintln!(
+                            "[harness-glass-gallery] warning: allocate overlay wl_shm ({}x{}) failed: {err}",
+                            self.width, self.height
+                        );
+                    }
+                }
             }
         }
         let need_px = self
@@ -549,10 +593,23 @@ impl GalleryApp {
             .map(|p| p.width() != self.width || p.height() != self.height)
             .unwrap_or(true);
         if need_px {
-            self.underlay_px = Some(Pixmap::new(self.width, self.height).expect("underlay pixmap"));
-            self.overlay_px = Some(Pixmap::new(self.width, self.height).expect("overlay pixmap"));
-            self.tracker.set_viewport(self.width, self.height);
-            self.retained.invalidate();
+            match (
+                Pixmap::new(self.width, self.height),
+                Pixmap::new(self.width, self.height),
+            ) {
+                (Some(u_px), Some(o_px)) => {
+                    self.underlay_px = Some(u_px);
+                    self.overlay_px = Some(o_px);
+                    self.tracker.set_viewport(self.width, self.height);
+                    self.retained.invalidate();
+                }
+                _ => {
+                    eprintln!(
+                        "[harness-glass-gallery] warning: allocate Pixmap ({}x{}) failed; keeping previous buffer",
+                        self.width, self.height
+                    );
+                }
+            }
         }
     }
 
@@ -1757,5 +1814,32 @@ mod tests {
         assert!(!f3);
         upload_pixmap_regions_into_slice(&mut bufs[s3], w, h, &px, &sched.upload_scratch, f3);
         assert_eq!(bufs[1], expected_bgra(&px));
+    }
+
+    #[test]
+    fn apply_output_geometry_clamps_extreme_dimensions_and_scale() {
+        let cfg = GalleryConfig::default();
+        let mut app = GalleryApp::new(GlassPalette::light(), cfg, false, true, 0.0, false, false);
+        app.pending_output_mode = Some((100_000, 90_000));
+        app.pending_output_scale = Some(1);
+        app.apply_output_geometry();
+        assert_eq!(app.width, MAX_CLIENT_DIM);
+        assert_eq!(app.height, MAX_CLIENT_DIM);
+
+        // 极端零值与非法 scale=0 也不崩溃，安全钳制到最小下限 640x480 与 scale=1
+        app.pending_output_mode = Some((0, 0));
+        app.pending_output_scale = Some(0);
+        app.apply_output_geometry();
+        assert_eq!(app.width, 640);
+        assert_eq!(app.height, 480);
+        assert_eq!(app.output_scale, 1);
+
+        // 正常 4K HiDPI 2x 输出正确映射为 1920x1080 逻辑尺寸
+        app.pending_output_mode = Some((3840, 2160));
+        app.pending_output_scale = Some(2);
+        app.apply_output_geometry();
+        assert_eq!(app.width, 1920);
+        assert_eq!(app.height, 1080);
+        assert_eq!(app.output_scale, 2);
     }
 }

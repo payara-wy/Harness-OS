@@ -482,8 +482,7 @@ pub struct ResolvedRuntimeConfig {
 
 #[cfg(unix)]
 fn current_euid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+    Some(unsafe { libc::geteuid() })
 }
 
 #[cfg(unix)]
@@ -522,32 +521,65 @@ fn tmpfs_fallback_cache_dir() -> PathBuf {
     uid_scoped_tmp_cache_dir()
 }
 
-/// 校验目录在 Unix 下非符号链接且归属当前 UID，并收紧共享 `/tmp` 子目录权限为 `0o700`。
-fn verify_private_cache_dir(dir: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return false;
-        }
-        if let Some(uid) = current_euid() {
-            if meta.uid() != uid {
-                return false;
-            }
-        }
-        if dir.starts_with("/tmp") || dir.starts_with("/var/tmp") {
-            if dir == Path::new("/tmp") || dir == Path::new("/var/tmp") {
-                return false;
-            }
-            if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-                return false;
-            }
-        }
+/// 通过 `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 打开目录句柄，并在同一 FD 上原子执行
+/// `fstat`（校验真实目录与当前 EUID 归属）与可选 `fchmod(fd, 0o700)`，彻底消除路径 TOCTOU 替换竞争。
+#[cfg(unix)]
+pub(crate) fn verify_and_tighten_private_dir(dir: &Path, tighten_0700: bool) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if dir == Path::new("/tmp") || dir == Path::new("/var/tmp") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to use shared /tmp or /var/tmp directly as private directory",
+        ));
     }
-    true
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "directory path contains NUL")
+    })?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path is not a directory",
+        ));
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    if st.st_uid != my_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("directory '{}' owned by uid {}, expected {my_uid}", dir.display(), st.st_uid),
+        ));
+    }
+    if tighten_0700 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_and_tighten_private_dir(_dir: &Path, _tighten_0700: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 校验目录在 Unix 下非符号链接且归属当前 UID，并收紧共享 `/tmp` 子目录权限为 `0o700`（全程 FD 绑定防 TOCTOU）。
+fn verify_private_cache_dir(dir: &Path) -> bool {
+    let tighten = dir.starts_with("/tmp") || dir.starts_with("/var/tmp");
+    verify_and_tighten_private_dir(dir, tighten).is_ok()
 }
 
 /// 探测目录是否可创建且可写入（Live ISO 只读根文件系统上安全返回 `false` 而绝不 panic）；

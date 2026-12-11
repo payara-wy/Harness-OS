@@ -765,22 +765,65 @@ impl SurfaceOverlayPipeline {
     fn is_renderable(&self, slot_idx: usize) -> bool {
         self.slot_uses_external(slot_idx) || self.image_initialized
     }
+}
 
-    /// 零管线重编可恢复重建后备纹理与多槽 Staging 缓冲（调用方必须先确保 GPU 队列空闲）。
-    /// 若新尺寸超限或显存/主机内存不足，自动清理中间对象并保留旧后备资源完好无损，永不 Panic。
-    unsafe fn resize_backing(
-        &mut self,
+/// 两阶段后备纹理缩放的预构建载体：未提交前 `Drop` 自动释放全部新建 Vulkan 句柄，绝不破坏旧后备纹理。
+struct StagedOverlayBacking {
+    device: ash::Device,
+    surface_image: Option<vk::Image>,
+    surface_memory: Option<vk::DeviceMemory>,
+    surface_view: Option<vk::ImageView>,
+    staging_buffer: Option<vk::Buffer>,
+    staging_memory: Option<vk::DeviceMemory>,
+    staging_ptr: *mut u8,
+    staging_mapped: bool,
+    staging_size: usize,
+    width: u32,
+    height: u32,
+}
+
+impl Drop for StagedOverlayBacking {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(sm) = self.staging_memory.take() {
+                if self.staging_mapped {
+                    self.device.unmap_memory(sm);
+                }
+                if let Some(sb) = self.staging_buffer.take() {
+                    self.device.destroy_buffer(sb, None);
+                }
+                self.device.free_memory(sm, None);
+            } else if let Some(sb) = self.staging_buffer.take() {
+                self.device.destroy_buffer(sb, None);
+            }
+            if let Some(v) = self.surface_view.take() {
+                self.device.destroy_image_view(v, None);
+            }
+            if let Some(img) = self.surface_image.take() {
+                self.device.destroy_image(img, None);
+            }
+            if let Some(mem) = self.surface_memory.take() {
+                self.device.free_memory(mem, None);
+            }
+        }
+    }
+}
+
+impl SurfaceOverlayPipeline {
+    /// 两阶段缩放阶段一（可失败预构建）：不修改 `self`，失败时自动释放全部新分配句柄。
+    unsafe fn prepare_resize_backing(
+        &self,
         instance: &ash::Instance,
         phys_dev: vk::PhysicalDevice,
         new_w: u32,
         new_h: u32,
         max_dim: u32,
-    ) -> Result<(), vk::Result> {
+    ) -> Result<Option<StagedOverlayBacking>, vk::Result> {
         if new_w == 0 || new_h == 0 || new_w > max_dim || new_h > max_dim {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
         if self.width == new_w && self.height == new_h {
-            return Ok(());
+            return Ok(None);
         }
         let frame_bytes = (new_w as usize)
             .checked_mul(new_h as usize)
@@ -800,38 +843,52 @@ impl SurfaceOverlayPipeline {
             vk::Format::B8G8R8A8_UNORM,
             self.img_usage,
         )?;
-        let (new_stage_buf, new_stage_mem) = match try_create_host_buffer(
+        let mut staged = StagedOverlayBacking {
+            device: self.device.clone(),
+            surface_image: Some(new_image),
+            surface_memory: Some(new_memory),
+            surface_view: Some(new_view),
+            staging_buffer: None,
+            staging_memory: None,
+            staging_ptr: std::ptr::null_mut(),
+            staging_mapped: false,
+            staging_size: stage_size_usize,
+            width: new_w,
+            height: new_h,
+        };
+        let (new_stage_buf, new_stage_mem) = try_create_host_buffer(
             instance,
             phys_dev,
             &self.device,
             stage_size,
             vk::BufferUsageFlags::TRANSFER_SRC,
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.device.destroy_image_view(new_view, None);
-                self.device.destroy_image(new_image, None);
-                self.device.free_memory(new_memory, None);
-                return Err(err);
-            }
-        };
-        let new_stage_ptr = match self.device.map_memory(
+        )?;
+        staged.staging_buffer = Some(new_stage_buf);
+        staged.staging_memory = Some(new_stage_mem);
+        let new_stage_ptr = self.device.map_memory(
             new_stage_mem,
             0,
             stage_size,
             vk::MemoryMapFlags::empty(),
-        ) {
-            Ok(ptr) => ptr as *mut u8,
-            Err(err) => {
-                self.device.destroy_buffer(new_stage_buf, None);
-                self.device.free_memory(new_stage_mem, None);
-                self.device.destroy_image_view(new_view, None);
-                self.device.destroy_image(new_image, None);
-                self.device.free_memory(new_memory, None);
-                return Err(err);
-            }
-        };
+        )? as *mut u8;
+        staged.staging_ptr = new_stage_ptr;
+        staged.staging_mapped = true;
         std::ptr::write_bytes(new_stage_ptr, 0, stage_size_usize);
+        Ok(Some(staged))
+    }
+
+    /// 两阶段缩放阶段二（不可失败原子提交）：将预构建资源换入 `self` 并销毁旧句柄。
+    unsafe fn commit_resize_backing(&mut self, mut staged: StagedOverlayBacking) {
+        let new_image = staged.surface_image.take().expect("staged overlay image");
+        let new_memory = staged.surface_memory.take().expect("staged overlay memory");
+        let new_view = staged.surface_view.take().expect("staged overlay view");
+        let new_stage_buf = staged.staging_buffer.take().expect("staged overlay buf");
+        let new_stage_mem = staged.staging_memory.take().expect("staged overlay mem");
+        let new_stage_ptr = staged.staging_ptr;
+        let stage_size_usize = staged.staging_size;
+        let new_w = staged.width;
+        let new_h = staged.height;
+        staged.staging_mapped = false;
 
         // 先将全部槽位描述符切换至新视图，再安全释放旧外部 DMA-BUF 与旧图像/暂存缓冲
         for slot in 0..self.staging_slots {
@@ -861,6 +918,23 @@ impl SurfaceOverlayPipeline {
         self.height = new_h;
         self.uploaded_seq = 0;
         self.image_initialized = false;
+    }
+
+    /// 零管线重编可恢复重建后备纹理与多槽 Staging 缓冲（调用方必须先确保 GPU 队列空闲）。
+    /// 若新尺寸超限或显存/主机内存不足，自动清理中间对象并保留旧后备资源完好无损，永不 Panic。
+    unsafe fn resize_backing(
+        &mut self,
+        instance: &ash::Instance,
+        phys_dev: vk::PhysicalDevice,
+        new_w: u32,
+        new_h: u32,
+        max_dim: u32,
+    ) -> Result<(), vk::Result> {
+        if let Some(staged) =
+            self.prepare_resize_backing(instance, phys_dev, new_w, new_h, max_dim)?
+        {
+            self.commit_resize_backing(staged);
+        }
         Ok(())
     }
 
@@ -1204,6 +1278,7 @@ pub struct VulkanGlassEngine {
     mip_stage_buf: vk::Buffer,
     mip_stage_mem: vk::DeviceMemory,
     mip_stage_ptr: *mut u16,
+    mip_stage_u16_len: usize,
 
     offscreen_image: vk::Image,
     offscreen_mem: vk::DeviceMemory,
@@ -1495,8 +1570,9 @@ impl VulkanGlassEngine {
         let pipeline_build_ms = t_pipe.elapsed().as_secs_f64() * 1000.0;
         let pipeline_cache_saved_bytes = pipeline_cache.save();
 
-        let mip_frame_bytes = (mip_w * mip_h * 8) as vk::DeviceSize;
+        let mip_frame_bytes = (mip_w as vk::DeviceSize) * (mip_h as vk::DeviceSize) * 8;
         let mip_stage_bytes = mip_frame_bytes * staging_slots as vk::DeviceSize;
+        let mip_stage_u16_len = (mip_stage_bytes / 2) as usize;
         let (mip_stage_buf, mip_stage_mem) = create_host_buffer(
             &instance,
             phys_dev,
@@ -1523,7 +1599,7 @@ impl VulkanGlassEngine {
             &instance,
             phys_dev,
             &device,
-            (width * height * 4) as vk::DeviceSize,
+            (width as vk::DeviceSize) * (height as vk::DeviceSize) * 4,
             vk::BufferUsageFlags::TRANSFER_DST,
         );
 
@@ -1586,6 +1662,7 @@ impl VulkanGlassEngine {
             mip_stage_buf,
             mip_stage_mem,
             mip_stage_ptr,
+            mip_stage_u16_len,
             offscreen_image,
             offscreen_mem,
             offscreen_view,
@@ -1601,12 +1678,13 @@ impl VulkanGlassEngine {
         engine
     }
 
-    /// 零管线重编可恢复动态缩放引擎至新物理分辨率：
+    /// 零管线重编可恢复动态缩放引擎至新物理分辨率（严格两阶段提交：全部资源预分配成功后才原子替换旧句柄）：
     /// - 保留全部已编译 Graphics/Compute Pipeline、ShaderModule、SSBO 与 `VkPipelineCache`；
     /// - 保持 `staging_slots`（`frames_in_flight`）与 Swapchain 槽位数严格一致；
-    /// - 仅重建尺寸相关图像与暂存缓冲（Mip 金字塔、背景纹理、Underlay DMA-BUF 目标、离屏与回读缓冲），
-    ///   并重新绑定 `glass_renderer` / `wave_renderer` 描述符；
-    /// - 全路径返回 `Result<(), String>`，若显存或主机内存不足则清理临时对象并安全降级，绝不 Panic。
+    /// - 阶段一仅构建独立的暂存/离屏/回读缓冲、`StagedMipPyramidResize` 与各 `StagedOverlayBacking`，完全不修改 `self`；
+    ///   任何一步显存或主机内存不足失败时，RAII 守卫自动释放全部临时句柄，`self.mip_pyramid` 与 `self.mip_stage_ptr`
+    ///   严格保持原尺寸一致，杜绝半失败导致的越界写；
+    /// - 阶段二在不可失败路径上原子替换句柄、更新描述符并销毁旧资源。
     ///
     /// # Safety
     /// 调用方必须确保 GPU 队列当前无未完成命令缓冲引用本引擎旧资源（内部亦会调用 `device_wait_idle`）。
@@ -1616,6 +1694,50 @@ impl VulkanGlassEngine {
         new_height: u32,
         atmosphere: Atmosphere,
     ) -> Result<(), String> {
+        struct StagedEngineBuffers {
+            device: ash::Device,
+            mip_buf: Option<vk::Buffer>,
+            mip_mem: Option<vk::DeviceMemory>,
+            mip_mapped: bool,
+            off_img: Option<vk::Image>,
+            off_mem: Option<vk::DeviceMemory>,
+            off_view: Option<vk::ImageView>,
+            rb_buf: Option<vk::Buffer>,
+            rb_mem: Option<vk::DeviceMemory>,
+        }
+        impl Drop for StagedEngineBuffers {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(rb_buf) = self.rb_buf.take() {
+                        self.device.destroy_buffer(rb_buf, None);
+                    }
+                    if let Some(rb_mem) = self.rb_mem.take() {
+                        self.device.free_memory(rb_mem, None);
+                    }
+                    if let Some(v) = self.off_view.take() {
+                        self.device.destroy_image_view(v, None);
+                    }
+                    if let Some(img) = self.off_img.take() {
+                        self.device.destroy_image(img, None);
+                    }
+                    if let Some(mem) = self.off_mem.take() {
+                        self.device.free_memory(mem, None);
+                    }
+                    if let Some(mm) = self.mip_mem.take() {
+                        if self.mip_mapped {
+                            self.device.unmap_memory(mm);
+                        }
+                        if let Some(mb) = self.mip_buf.take() {
+                            self.device.destroy_buffer(mb, None);
+                        }
+                        self.device.free_memory(mm, None);
+                    } else if let Some(mb) = self.mip_buf.take() {
+                        self.device.destroy_buffer(mb, None);
+                    }
+                }
+            }
+        }
+
         let new_width = new_width.clamp(64, self.max_image_dim_2d);
         let new_height = new_height.clamp(64, self.max_image_dim_2d);
         if new_width == self.width && new_height == self.height {
@@ -1645,7 +1767,7 @@ impl VulkanGlassEngine {
             (new_width, new_height, 6u32, 0.0f32)
         };
 
-        // 先预分配独立的新暂存/离屏/回读资源；若任一步 OOM 失败，清理临时对象且完全不破坏当前引擎状态！
+        // ========== 阶段一：全量可失败预构建（绝对不修改 self 的任何状态或描述符） ==========
         let mip_frame_bytes = (mip_w as vk::DeviceSize)
             .checked_mul(mip_h as vk::DeviceSize)
             .and_then(|v| v.checked_mul(8))
@@ -1653,6 +1775,35 @@ impl VulkanGlassEngine {
         let mip_stage_bytes = mip_frame_bytes
             .checked_mul(self.staging_slots as vk::DeviceSize)
             .ok_or_else(|| "mip stage ring size overflow".to_string())?;
+        let new_mip_u16_len = usize::try_from(mip_stage_bytes / 2)
+            .map_err(|_| "mip stage u16 length overflow".to_string())?;
+        let composited_bytes = (new_width as usize)
+            .checked_mul(new_height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "composited backdrop buffer size overflow".to_string())?;
+        let rb_bytes = (new_width as vk::DeviceSize)
+            .checked_mul(new_height as vk::DeviceSize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "readback buffer size overflow".to_string())?;
+
+        let mut new_composited = Vec::new();
+        new_composited
+            .try_reserve_exact(composited_bytes)
+            .map_err(|e| format!("allocate composited backdrop host buffer failed: {e}"))?;
+        new_composited.resize(composited_bytes, 0);
+
+        let mut staged_bufs = StagedEngineBuffers {
+            device: self.device.clone(),
+            mip_buf: None,
+            mip_mem: None,
+            mip_mapped: false,
+            off_img: None,
+            off_mem: None,
+            off_view: None,
+            rb_buf: None,
+            rb_mem: None,
+        };
+
         let (new_mip_buf, new_mip_mem) = try_create_host_buffer(
             &self.instance,
             self.phys_dev,
@@ -1661,21 +1812,21 @@ impl VulkanGlassEngine {
             vk::BufferUsageFlags::TRANSFER_SRC,
         )
         .map_err(|e| format!("allocate resized mip staging buffer failed: {e:?}"))?;
-        let new_mip_ptr = match self.device.map_memory(
-            new_mip_mem,
-            0,
-            mip_stage_bytes,
-            vk::MemoryMapFlags::empty(),
-        ) {
-            Ok(ptr) => ptr as *mut u16,
-            Err(e) => {
-                self.device.destroy_buffer(new_mip_buf, None);
-                self.device.free_memory(new_mip_mem, None);
-                return Err(format!("map resized mip staging buffer failed: {e:?}"));
-            }
-        };
+        staged_bufs.mip_buf = Some(new_mip_buf);
+        staged_bufs.mip_mem = Some(new_mip_mem);
+        let new_mip_ptr = self
+            .device
+            .map_memory(
+                new_mip_mem,
+                0,
+                mip_stage_bytes,
+                vk::MemoryMapFlags::empty(),
+            )
+            .map_err(|e| format!("map resized mip staging buffer failed: {e:?}"))?
+            as *mut u16;
+        staged_bufs.mip_mapped = true;
 
-        let (new_off_img, new_off_mem, new_off_view) = match try_create_2d_image(
+        let (new_off_img, new_off_mem, new_off_view) = try_create_2d_image(
             &self.instance,
             self.phys_dev,
             &self.device,
@@ -1685,103 +1836,93 @@ impl VulkanGlassEngine {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::TRANSFER_SRC,
-        ) {
-            Ok(triple) => triple,
-            Err(e) => {
-                self.device.unmap_memory(new_mip_mem);
-                self.device.destroy_buffer(new_mip_buf, None);
-                self.device.free_memory(new_mip_mem, None);
-                return Err(format!("allocate resized offscreen image failed: {e:?}"));
-            }
-        };
-        let rb_bytes = (new_width as vk::DeviceSize)
-            .checked_mul(new_height as vk::DeviceSize)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| {
-                self.device.destroy_image_view(new_off_view, None);
-                self.device.destroy_image(new_off_img, None);
-                self.device.free_memory(new_off_mem, None);
-                self.device.unmap_memory(new_mip_mem);
-                self.device.destroy_buffer(new_mip_buf, None);
-                self.device.free_memory(new_mip_mem, None);
-                "readback buffer size overflow".to_string()
-            })?;
-        let (new_rb_buf, new_rb_mem) = match try_create_host_buffer(
+        )
+        .map_err(|e| format!("allocate resized offscreen image failed: {e:?}"))?;
+        staged_bufs.off_img = Some(new_off_img);
+        staged_bufs.off_mem = Some(new_off_mem);
+        staged_bufs.off_view = Some(new_off_view);
+
+        let (new_rb_buf, new_rb_mem) = try_create_host_buffer(
             &self.instance,
             self.phys_dev,
             &self.device,
             rb_bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.device.destroy_image_view(new_off_view, None);
-                self.device.destroy_image(new_off_img, None);
-                self.device.free_memory(new_off_mem, None);
-                self.device.unmap_memory(new_mip_mem);
-                self.device.destroy_buffer(new_mip_buf, None);
-                self.device.free_memory(new_mip_mem, None);
-                return Err(format!("allocate resized readback buffer failed: {e:?}"));
-            }
-        };
+        )
+        .map_err(|e| format!("allocate resized readback buffer failed: {e:?}"))?;
+        staged_bufs.rb_buf = Some(new_rb_buf);
+        staged_bufs.rb_mem = Some(new_rb_mem);
 
-        let cleanup_staged = |device: &ash::Device| {
-            device.destroy_buffer(new_rb_buf, None);
-            device.free_memory(new_rb_mem, None);
-            device.destroy_image_view(new_off_view, None);
-            device.destroy_image(new_off_img, None);
-            device.free_memory(new_off_mem, None);
-            device.unmap_memory(new_mip_mem);
-            device.destroy_buffer(new_mip_buf, None);
-            device.free_memory(new_mip_mem, None);
-        };
-
-        if let Err(e) =
-            self.mip_pyramid
-                .resize(&self.instance, self.phys_dev, mip_w, mip_h, mip_levels)
-        {
-            cleanup_staged(&self.device);
-            return Err(format!("resize BackdropMipPyramid failed: {e}"));
-        }
-        // mip_pyramid 已切换至新视图，立即重绑防悬垂描述符
-        self.glass_renderer.rebind_backdrop(&self.mip_pyramid);
-        self.wave_renderer.rebind_backdrop(&self.mip_pyramid);
-
-        if let Err(e) = self.backdrop_blit.resize_backing(
-            &self.instance,
-            self.phys_dev,
-            new_width,
-            new_height,
-            self.max_image_dim_2d,
-        ) {
-            cleanup_staged(&self.device);
-            return Err(format!("resize backdrop_blit failed: {e:?}"));
-        }
-        self.glass_renderer
-            .bind_sharp_backdrop(self.backdrop_blit.sampler, self.backdrop_blit.surface_view);
-
-        if let Err(e) = self.underlay_dmabuf_pipe.resize_backing(
-            &self.instance,
-            self.phys_dev,
-            new_width,
-            new_height,
-            self.max_image_dim_2d,
-        ) {
-            cleanup_staged(&self.device);
-            return Err(format!("resize underlay_dmabuf_pipe failed: {e:?}"));
-        }
-        // 仅当 overlay 尚无有效画面时同步缩放其后备纹理；已有有效前景帧时留待客户端新帧到达再替换，防缩放闪空
-        if !self.overlay.image_initialized && !self.overlay.slot_using_external.iter().any(|&v| v) {
-            let _ = self.overlay.resize_backing(
+        // 预构建 Mip 金字塔与各后备管线图像：任意一步失败均由各自 RAII Drop 完整回收，self 原封不动
+        let staged_mip = self
+            .mip_pyramid
+            .prepare_resize(&self.instance, self.phys_dev, mip_w, mip_h, mip_levels)
+            .map_err(|e| format!("prepare BackdropMipPyramid resize failed: {e}"))?;
+        let staged_backdrop = self
+            .backdrop_blit
+            .prepare_resize_backing(
                 &self.instance,
                 self.phys_dev,
                 new_width,
                 new_height,
                 self.max_image_dim_2d,
-            );
+            )
+            .map_err(|e| format!("prepare backdrop_blit resize failed: {e:?}"))?;
+        let staged_underlay = self
+            .underlay_dmabuf_pipe
+            .prepare_resize_backing(
+                &self.instance,
+                self.phys_dev,
+                new_width,
+                new_height,
+                self.max_image_dim_2d,
+            )
+            .map_err(|e| format!("prepare underlay_dmabuf_pipe resize failed: {e:?}"))?;
+        // 仅当 overlay 尚无有效画面时尝试同步预构建其后备纹理；已有有效前景帧时留待客户端新帧到达再替换，防缩放闪空
+        let staged_overlay =
+            if !self.overlay.image_initialized && !self.overlay.slot_using_external.iter().any(|&v| v) {
+                self.overlay
+                    .prepare_resize_backing(
+                        &self.instance,
+                        self.phys_dev,
+                        new_width,
+                        new_height,
+                        self.max_image_dim_2d,
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+
+        // ========== 阶段二：不可失败原子提交并释放旧句柄 ==========
+        if let Some(sm) = staged_mip {
+            self.mip_pyramid.commit_resize(sm);
+            self.glass_renderer.rebind_backdrop(&self.mip_pyramid);
+            self.wave_renderer.rebind_backdrop(&self.mip_pyramid);
+        }
+        if let Some(sb) = staged_backdrop {
+            self.backdrop_blit.commit_resize_backing(sb);
+            self.glass_renderer
+                .bind_sharp_backdrop(self.backdrop_blit.sampler, self.backdrop_blit.surface_view);
+        }
+        if let Some(su) = staged_underlay {
+            self.underlay_dmabuf_pipe.commit_resize_backing(su);
+        }
+        if let Some(so) = staged_overlay {
+            self.overlay.commit_resize_backing(so);
         }
 
-        // 所有核心分配均已成功：提交新状态与光学参数并释放旧缓冲
+        // 取出所有权，解除 staged_bufs 的清理职责
+        let new_mip_buf = staged_bufs.mip_buf.take().unwrap();
+        let new_mip_mem = staged_bufs.mip_mem.take().unwrap();
+        staged_bufs.mip_mapped = false;
+        let new_off_img = staged_bufs.off_img.take().unwrap();
+        let new_off_mem = staged_bufs.off_mem.take().unwrap();
+        let new_off_view = staged_bufs.off_view.take().unwrap();
+        let new_rb_buf = staged_bufs.rb_buf.take().unwrap();
+        let new_rb_mem = staged_bufs.rb_mem.take().unwrap();
+
         self.resolved_cfg = next_resolved;
         self.glass_renderer.set_mip_lod_bias(mip_lod_bias);
         self.glass_renderer
@@ -1791,6 +1932,7 @@ impl VulkanGlassEngine {
         let old_mip_mem = std::mem::replace(&mut self.mip_stage_mem, new_mip_mem);
         let old_mip_buf = std::mem::replace(&mut self.mip_stage_buf, new_mip_buf);
         self.mip_stage_ptr = new_mip_ptr;
+        self.mip_stage_u16_len = new_mip_u16_len;
         self.device.unmap_memory(old_mip_mem);
         self.device.destroy_buffer(old_mip_buf, None);
         self.device.free_memory(old_mip_mem, None);
@@ -1809,8 +1951,7 @@ impl VulkanGlassEngine {
 
         self.width = new_width;
         self.height = new_height;
-        self.composited_bgra8
-            .resize((new_width as usize) * (new_height as usize) * 4, 0);
+        self.composited_bgra8 = new_composited;
         self.backdrop_upload_seq = 0;
         self.update_backdrop(atmosphere, 0.0);
         Ok(())
@@ -1832,17 +1973,17 @@ impl VulkanGlassEngine {
 
     /// 局部或全屏合成 Underlay 到 `composited_bgra8`，并将对应区域写入当前帧槽位的 `mip_stage_buf`
     /// （使用 512B L1 常驻 `u8 -> f16` LUT；Half-Mip 时执行 2×2 盒式预滤波消除锯齿闪烁）。
-    /// 返回 `(mip_dirty_rect, mip_slot_byte_offset)`。
+    /// 写入前按 `self.mip_stage_u16_len` 严格做 `checked_mul`/`checked_add` 边界校验；若超出映射容量返回 `None` 拒绝越界写。
     unsafe fn stage_composited_backdrop_region(
         &mut self,
         slot_idx: usize,
         underlay_bgra: Option<&[u8]>,
         underlay_extent: Option<(u32, u32)>,
         dirty_rect: Option<vk::Rect2D>,
-    ) -> (vk::Rect2D, vk::DeviceSize) {
+    ) -> Option<(vk::Rect2D, vk::DeviceSize)> {
         let w = self.width as usize;
         let h = self.height as usize;
-        let expected_bytes = w * h * 4;
+        let expected_bytes = w.checked_mul(h).and_then(|v| v.checked_mul(4))?;
 
         let (x0, y0, x1, y1) = match dirty_rect {
             Some(r) => {
@@ -1860,7 +2001,7 @@ impl VulkanGlassEngine {
         };
 
         // 1. 仅在脏矩形区域内将 Underlay 与基础环境光场合成到 composited_bgra8
-        if self.base_bgra8.len() == expected_bytes {
+        if self.base_bgra8.len() == expected_bytes && self.composited_bgra8.len() == expected_bytes {
             let base = &self.base_bgra8;
             let dst = &mut self.composited_bgra8;
             let exact_match = underlay_bgra.filter(|s| {
@@ -2005,11 +2146,20 @@ impl VulkanGlassEngine {
         }
 
         // 2. 将对应区域紧凑编码为 RGBA16F 写入当前槽位的 mip_stage_ptr（Full 1:1 或 Half 2×2 盒式预滤波）
+        if self.composited_bgra8.len() != expected_bytes || w == 0 || h == 0 {
+            return None;
+        }
         let mip_w = self.mip_pyramid.extent.width as usize;
         let mip_h = self.mip_pyramid.extent.height as usize;
+        if mip_w == 0 || mip_h == 0 || self.staging_slots == 0 {
+            return None;
+        }
         let slot = slot_idx % self.staging_slots;
-        let mip_slot_u16_offset = slot * mip_w * mip_h * 4;
-        let mip_slot_byte_offset = (mip_slot_u16_offset * 2) as vk::DeviceSize;
+        let mip_slot_u16_offset = slot
+            .checked_mul(mip_w)
+            .and_then(|v| v.checked_mul(mip_h))
+            .and_then(|v| v.checked_mul(4))?;
+        let mip_slot_byte_offset = (mip_slot_u16_offset.checked_mul(2)?) as vk::DeviceSize;
         let lut = &self.u8_to_f16_lut;
         let one_f16 = lut[255];
         let src_bgra = &self.composited_bgra8;
@@ -2021,9 +2171,20 @@ impl VulkanGlassEngine {
             let my1 = y1.div_ceil(2).min(mip_h).max(my0 + 1).min(mip_h);
             let mrw = mx1 - mx0;
             let mrh = my1 - my0;
+            let write_u16_len = mrw.checked_mul(mrh).and_then(|v| v.checked_mul(4))?;
+            if mip_slot_u16_offset
+                .checked_add(write_u16_len)
+                .is_none_or(|end| end > self.mip_stage_u16_len)
+            {
+                eprintln!(
+                    "[VulkanGlassEngine] blocked OOB half-mip stage write (offset={mip_slot_u16_offset}, len={write_u16_len}, cap={})",
+                    self.mip_stage_u16_len
+                );
+                return None;
+            }
 
             let dst16 =
-                std::slice::from_raw_parts_mut(self.mip_stage_ptr.add(mip_slot_u16_offset), mrw * mrh * 4);
+                std::slice::from_raw_parts_mut(self.mip_stage_ptr.add(mip_slot_u16_offset), write_u16_len);
             for ly in 0..mrh {
                 let sy0 = ((my0 + ly) * 2).min(h - 1);
                 let sy1 = (sy0 + 1).min(h - 1);
@@ -2065,7 +2226,7 @@ impl VulkanGlassEngine {
                 }
             }
 
-            (
+            Some((
                 vk::Rect2D {
                     offset: vk::Offset2D {
                         x: mx0 as i32,
@@ -2077,12 +2238,23 @@ impl VulkanGlassEngine {
                     },
                 },
                 mip_slot_byte_offset,
-            )
+            ))
         } else {
             let mrw = x1 - x0;
             let mrh = y1 - y0;
+            let write_u16_len = mrw.checked_mul(mrh).and_then(|v| v.checked_mul(4))?;
+            if mip_slot_u16_offset
+                .checked_add(write_u16_len)
+                .is_none_or(|end| end > self.mip_stage_u16_len)
+            {
+                eprintln!(
+                    "[VulkanGlassEngine] blocked OOB full-mip stage write (offset={mip_slot_u16_offset}, len={write_u16_len}, cap={})",
+                    self.mip_stage_u16_len
+                );
+                return None;
+            }
             let dst16 =
-                std::slice::from_raw_parts_mut(self.mip_stage_ptr.add(mip_slot_u16_offset), mrw * mrh * 4);
+                std::slice::from_raw_parts_mut(self.mip_stage_ptr.add(mip_slot_u16_offset), write_u16_len);
             for ly in 0..mrh {
                 let src_row = (y0 + ly) * w;
                 let dst_row = ly * mrw * 4;
@@ -2096,7 +2268,7 @@ impl VulkanGlassEngine {
                 }
             }
 
-            (
+            Some((
                 vk::Rect2D {
                     offset: vk::Offset2D {
                         x: x0 as i32,
@@ -2108,7 +2280,7 @@ impl VulkanGlassEngine {
                     },
                 },
                 mip_slot_byte_offset,
-            )
+            ))
         }
     }
 
@@ -2526,7 +2698,7 @@ impl VulkanGlassEngine {
                     None
                 };
 
-                let (mip_rect, mip_slot_byte_offset) = self.stage_composited_backdrop_region(
+                let staged_mip = self.stage_composited_backdrop_region(
                     slot,
                     underlay_bgra,
                     underlay_extent,
@@ -2543,75 +2715,77 @@ impl VulkanGlassEngine {
                     dirty_rect,
                 );
 
-                let is_partial_mip = dirty_rect.is_some() && self.pyramid_initialized;
-                let mip0_old_layout = if is_partial_mip {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                };
-                let mip0_to_dst = [vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(mip0_old_layout)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(self.mip_pyramid.image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })];
-                self.device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &mip0_to_dst,
-                );
+                if let Some((mip_rect, mip_slot_byte_offset)) = staged_mip {
+                    let is_partial_mip = dirty_rect.is_some() && self.pyramid_initialized;
+                    let mip0_old_layout = if is_partial_mip {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    };
+                    let mip0_to_dst = [vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_READ)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(mip0_old_layout)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .image(self.mip_pyramid.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })];
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &mip0_to_dst,
+                    );
 
-                let mip_copy = [vk::BufferImageCopy::default()
-                    .buffer_offset(mip_slot_byte_offset)
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_offset(vk::Offset3D {
-                        x: mip_rect.offset.x,
-                        y: mip_rect.offset.y,
-                        z: 0,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: mip_rect.extent.width,
-                        height: mip_rect.extent.height,
-                        depth: 1,
-                    })];
-                self.device.cmd_copy_buffer_to_image(
-                    cmd,
-                    self.mip_stage_buf,
-                    self.mip_pyramid.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &mip_copy,
-                );
+                    let mip_copy = [vk::BufferImageCopy::default()
+                        .buffer_offset(mip_slot_byte_offset)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_offset(vk::Offset3D {
+                            x: mip_rect.offset.x,
+                            y: mip_rect.offset.y,
+                            z: 0,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: mip_rect.extent.width,
+                            height: mip_rect.extent.height,
+                            depth: 1,
+                        })];
+                    self.device.cmd_copy_buffer_to_image(
+                        cmd,
+                        self.mip_stage_buf,
+                        self.mip_pyramid.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &mip_copy,
+                    );
 
-                // Pass 2: 全屏或 Tile-Scoped 13-Tap Compute Mip 降采样
-                self.mip_pyramid.record_downsample_region(
-                    cmd,
-                    if is_partial_mip { Some(mip_rect) } else { None },
-                    self.pyramid_initialized,
-                );
+                    // Pass 2: 全屏或 Tile-Scoped 13-Tap Compute Mip 降采样
+                    self.mip_pyramid.record_downsample_region(
+                        cmd,
+                        if is_partial_mip { Some(mip_rect) } else { None },
+                        self.pyramid_initialized,
+                    );
 
-                let total_mip_px = (self.mip_pyramid.extent.width as f64
-                    * self.mip_pyramid.extent.height as f64)
-                    .max(1.0);
-                let dirty_mip_px = mip_rect.extent.width as f64 * mip_rect.extent.height as f64;
-                report.ran_downsample = true;
-                report.used_partial_mip = is_partial_mip;
-                report.mip_dirty_area_pct = (100.0 * dirty_mip_px / total_mip_px) as f32;
+                    let total_mip_px = (self.mip_pyramid.extent.width as f64
+                        * self.mip_pyramid.extent.height as f64)
+                        .max(1.0);
+                    let dirty_mip_px = mip_rect.extent.width as f64 * mip_rect.extent.height as f64;
+                    report.ran_downsample = true;
+                    report.used_partial_mip = is_partial_mip;
+                    report.mip_dirty_area_pct = (100.0 * dirty_mip_px / total_mip_px) as f32;
+                }
             }
 
             self.uploaded_underlay_seq = underlay_seq;
@@ -3152,12 +3326,63 @@ impl VulkanGlassEngine {
         )
     }
 
-    /// 完整双路零拷贝离屏渲染入口：同时支持 `underlay_dmabuf`（可折射底层）与 `overlay_dmabuf`（透明前景层）。
+    /// 将当前 `readback_mem` 中的离屏渲染像素安全映射并转换为 RGBA8（按 `self.color_format` 自动决定是否交换 R/B 通道）。
+    /// 全路径返回 `Result`，彻底消除 `map_memory` 或主机内存分配失败时的运行期 Panic。
+    ///
+    /// # Safety
+    /// 调用方必须确保 GPU 对 `self.readback_buf` 的拷贝提交已通过 Fence 完成且无并发映射。
+    pub unsafe fn try_readback_rgba(&self) -> Result<Vec<u8>, String> {
+        let byte_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "readback byte length overflow".to_string())?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(byte_len)
+            .map_err(|e| format!("allocate readback rgba buffer failed: {e}"))?;
+        rgba.resize(byte_len, 0);
+
+        let ptr = self
+            .device
+            .map_memory(
+                self.readback_mem,
+                0,
+                byte_len as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )
+            .map_err(|e| format!("map readback memory failed: {e:?}"))? as *const u8;
+        let raw_pixels = std::slice::from_raw_parts(ptr, byte_len);
+        let swap_rb = matches!(
+            self.color_format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        for (dst, src) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(raw_pixels.as_chunks::<4>().0.iter())
+        {
+            if swap_rb {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            } else {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+            dst[3] = 255;
+        }
+        self.device.unmap_memory(self.readback_mem);
+        Ok(rgba)
+    }
+
+    /// 完整双路零拷贝离屏渲染入口（可恢复 `Result` 版本）：同时支持 `underlay_dmabuf` 与 `overlay_dmabuf`，
+    /// 命令录制、队列提交、显存映射与 PNG 落盘全路径返回 `Result`，不触发 Panic。
     ///
     /// # Safety
     /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn render_offscreen_frame_with_dmabufs(
+    pub unsafe fn try_render_offscreen_frame_with_dmabufs(
         &mut self,
         glass_instances: &[GlassInstance],
         underlay_seq: u64,
@@ -3171,18 +3396,18 @@ impl VulkanGlassEngine {
         sweep: &SweepWaveParams,
         out_path: Option<&Path>,
         readback_rgba: Option<&mut Vec<u8>>,
-    ) -> FrameRenderStats {
+    ) -> Result<FrameRenderStats, String> {
         let t0 = Instant::now();
         self.device
             .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
-            .expect("reset cmd");
+            .map_err(|e| format!("reset offscreen cmd_buf failed: {e:?}"))?;
         self.device
             .begin_command_buffer(
                 self.cmd_buf,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
-            .expect("begin cmd");
+            .map_err(|e| format!("begin offscreen cmd_buf failed: {e:?}"))?;
 
         let mut used_dmabuf = false;
         if let Some(dmabuf) = overlay_dmabuf {
@@ -3243,9 +3468,13 @@ impl VulkanGlassEngine {
                 &region,
             );
         }
-        self.device.end_command_buffer(self.cmd_buf).expect("end cmd");
+        self.device
+            .end_command_buffer(self.cmd_buf)
+            .map_err(|e| format!("end offscreen cmd_buf failed: {e:?}"))?;
 
-        self.device.reset_fences(&[self.fence]).expect("reset fence");
+        self.device
+            .reset_fences(&[self.fence])
+            .map_err(|e| format!("reset offscreen fence failed: {e:?}"))?;
         let cmds = [self.cmd_buf];
         self.device
             .queue_submit(
@@ -3253,60 +3482,32 @@ impl VulkanGlassEngine {
                 &[vk::SubmitInfo::default().command_buffers(&cmds)],
                 self.fence,
             )
-            .expect("queue_submit");
+            .map_err(|e| format!("offscreen queue_submit failed: {e:?}"))?;
         self.device
             .wait_for_fences(&[self.fence], true, u64::MAX)
-            .expect("wait_for_fences");
+            .map_err(|e| format!("offscreen wait_for_fences failed: {e:?}"))?;
         let gpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         if need_readback {
-            let byte_len = (self.width as usize) * (self.height as usize) * 4;
-            let ptr = self
-                .device
-                .map_memory(
-                    self.readback_mem,
-                    0,
-                    byte_len as vk::DeviceSize,
-                    vk::MemoryMapFlags::empty(),
-                )
-                .expect("map readback") as *const u8;
-            let raw_pixels = std::slice::from_raw_parts(ptr, byte_len);
-            let mut rgba = vec![0u8; byte_len];
-            let swap_rb = matches!(
-                self.color_format,
-                vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-            );
-            for (dst, src) in rgba
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(raw_pixels.as_chunks::<4>().0.iter())
-            {
-                if swap_rb {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                } else {
-                    dst[0] = src[0];
-                    dst[1] = src[1];
-                    dst[2] = src[2];
-                }
-                dst[3] = 255;
-            }
-            self.device.unmap_memory(self.readback_mem);
-
+            let rgba = self.try_readback_rgba()?;
             if let Some(out_path) = out_path {
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).expect("create png output dir");
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create png output dir failed: {e}"))?;
                     }
                 }
-                let file = File::create(out_path).expect("create png");
+                let file = File::create(out_path)
+                    .map_err(|e| format!("create png '{}' failed: {e}", out_path.display()))?;
                 let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.set_depth(png::BitDepth::Eight);
-                let mut writer = encoder.write_header().expect("png header");
-                writer.write_image_data(&rgba).expect("png pixels");
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| format!("write png header failed: {e}"))?;
+                writer
+                    .write_image_data(&rgba)
+                    .map_err(|e| format!("write png pixels failed: {e}"))?;
             }
             if let Some(out_vec) = readback_rgba {
                 *out_vec = rgba;
@@ -3314,7 +3515,7 @@ impl VulkanGlassEngine {
         }
 
         let rendered_panels = glass_instances.len().min(MAX_GLASS_INSTANCES);
-        FrameRenderStats {
+        Ok(FrameRenderStats {
             device_name: self.device_name.clone(),
             width: self.width,
             height: self.height,
@@ -3342,6 +3543,70 @@ impl VulkanGlassEngine {
             used_underlay_dmabuf: report.used_underlay_dmabuf,
             mip_dirty_area_pct: report.mip_dirty_area_pct,
             gpu_ms,
+        })
+    }
+
+    /// 完整双路零拷贝离屏渲染兼容包装：委托至 [`Self::try_render_offscreen_frame_with_dmabufs`]，
+    /// 失败时打印诊断日志并安全降级返回统计对象，绝不触发运行期 Panic。
+    ///
+    /// # Safety
+    /// 调用者必须确保此时不存在并发访问同一 `VulkanGlassEngine` 内部 `cmd_buf`、`fence` 或回读缓冲的提交。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_offscreen_frame_with_dmabufs(
+        &mut self,
+        glass_instances: &[GlassInstance],
+        underlay_seq: u64,
+        underlay_bgra: Option<&[u8]>,
+        underlay_dmabuf: Option<&DmaBufBufferData>,
+        underlay_damage: &[PhysicalRect],
+        overlay_seq: u64,
+        overlay_bgra: Option<&[u8]>,
+        overlay_dmabuf: Option<&DmaBufBufferData>,
+        overlay_damage: &[PhysicalRect],
+        sweep: &SweepWaveParams,
+        out_path: Option<&Path>,
+        readback_rgba: Option<&mut Vec<u8>>,
+    ) -> FrameRenderStats {
+        match self.try_render_offscreen_frame_with_dmabufs(
+            glass_instances,
+            underlay_seq,
+            underlay_bgra,
+            underlay_dmabuf,
+            underlay_damage,
+            overlay_seq,
+            overlay_bgra,
+            overlay_dmabuf,
+            overlay_damage,
+            sweep,
+            out_path,
+            readback_rgba,
+        ) {
+            Ok(stats) => stats,
+            Err(err) => {
+                eprintln!("[VulkanGlassEngine] offscreen frame failed gracefully: {err}");
+                FrameRenderStats {
+                    device_name: self.device_name.clone(),
+                    width: self.width,
+                    height: self.height,
+                    mip_extent: (
+                        self.mip_pyramid.extent.width,
+                        self.mip_pyramid.extent.height,
+                    ),
+                    mip_levels: self.mip_pyramid.mip_levels,
+                    glass_panels: 0,
+                    ssbo_bytes: 0,
+                    glass_draw_calls: 0,
+                    overlay_draw_calls: 0,
+                    wave_draw_calls: 0,
+                    ran_downsample_pass: false,
+                    used_partial_mip: false,
+                    used_partial_overlay: false,
+                    used_dmabuf: false,
+                    used_underlay_dmabuf: false,
+                    mip_dirty_area_pct: 0.0,
+                    gpu_ms: 0.0,
+                }
+            }
         }
     }
 }
@@ -3584,6 +3849,72 @@ mod tests {
                 "cross-size overlay must stretch across full 960px viewport without right-edge clipping (got BGRA={:?})",
                 &bgra[right_off..right_off + 4]
             );
+        }
+    }
+
+    #[test]
+    fn vulkan_engine_two_phase_resize_preserves_state_on_staged_failure_and_blocks_oob_mip_write() {
+        unsafe {
+            let mut engine = VulkanGlassEngine::new(
+                480,
+                320,
+                Atmosphere::GalleryLight,
+                &[],
+                false,
+            );
+            let orig_mip_extent = engine.mip_pyramid.extent;
+            let orig_u16_len = engine.mip_stage_u16_len;
+
+            // 模拟阶段一：mip_pyramid.prepare_resize 成功，但随后的 backdrop_blit.prepare_resize_backing 因超限失败
+            let staged_mip = engine
+                .mip_pyramid
+                .prepare_resize(&engine.instance, engine.phys_dev, 384, 256, 5)
+                .expect("prepare mip resize must succeed");
+            assert!(staged_mip.is_some());
+            let bad_backdrop = engine.backdrop_blit.prepare_resize_backing(
+                &engine.instance,
+                engine.phys_dev,
+                768,
+                512,
+                256, // 故意给小于目标尺寸的上限以触发阶段一失败
+            );
+            assert!(bad_backdrop.is_err());
+            // 丢弃预构建对象模拟提前返回 Err：原 mip_pyramid 与 mip_stage_u16_len 必须完好无损！
+            drop(staged_mip);
+            assert_eq!(engine.mip_pyramid.extent, orig_mip_extent);
+            assert_eq!(engine.mip_stage_u16_len, orig_u16_len);
+
+            // 验证 stage_composited_backdrop_region 的显式容量守卫可拦截越界写
+            engine.mip_stage_u16_len = 16;
+            assert!(
+                engine
+                    .stage_composited_backdrop_region(0, None, None, None)
+                    .is_none(),
+                "OOB mip staging write must be blocked by mip_stage_u16_len guard"
+            );
+            engine.mip_stage_u16_len = orig_u16_len;
+
+            // 恢复后可恢复离屏渲染 + try_readback_rgba 正常工作
+            let sweep = SweepWaveParams::default();
+            let mut rgba = Vec::new();
+            let stats = engine
+                .try_render_offscreen_frame_with_dmabufs(
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    0,
+                    None,
+                    None,
+                    &[],
+                    &sweep,
+                    None,
+                    Some(&mut rgba),
+                )
+                .expect("fallible offscreen render must succeed");
+            assert_eq!(stats.width, 480);
+            assert_eq!(rgba.len(), 480 * 320 * 4);
         }
     }
 }

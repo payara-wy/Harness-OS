@@ -31,6 +31,46 @@ pub struct BackdropMipPyramid {
     shader_module: vk::ShaderModule,
 }
 
+/// 两阶段动态缩放的预构建暂存载体：若在最终原子提交前被丢弃（例如相邻引擎资源分配失败），
+/// `Drop` 自动释放所有新建的 Vulkan 句柄，确保旧 `BackdropMipPyramid` 状态 100% 完好无损。
+pub struct StagedMipPyramidResize {
+    device: ash::Device,
+    image: Option<vk::Image>,
+    memory: Option<vk::DeviceMemory>,
+    full_view: Option<vk::ImageView>,
+    mip_views: Vec<vk::ImageView>,
+    sampler: Option<vk::Sampler>,
+    descriptor_pool: Option<vk::DescriptorPool>,
+    step_sets: Vec<vk::DescriptorSet>,
+    extent: vk::Extent2D,
+    mip_levels: u32,
+}
+
+impl Drop for StagedMipPyramidResize {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(dp) = self.descriptor_pool.take() {
+                self.device.destroy_descriptor_pool(dp, None);
+            }
+            if let Some(s) = self.sampler.take() {
+                self.device.destroy_sampler(s, None);
+            }
+            for v in self.mip_views.drain(..) {
+                self.device.destroy_image_view(v, None);
+            }
+            if let Some(fv) = self.full_view.take() {
+                self.device.destroy_image_view(fv, None);
+            }
+            if let Some(img) = self.image.take() {
+                self.device.destroy_image(img, None);
+            }
+            if let Some(mem) = self.memory.take() {
+                self.device.free_memory(mem, None);
+            }
+        }
+    }
+}
+
 impl BackdropMipPyramid {
     /// 创建共享背景纹理与 Compute 13-Tap 管线。
     /// `compute_spv` 为 `downsample13tap.comp` 编译后的 SPIR-V 字节码。
@@ -325,20 +365,21 @@ impl BackdropMipPyramid {
         Ok(res)
     }
 
-    /// 零管线重编动态缩放：保留已编译的 13-Tap Compute Pipeline、ShaderModule 与 DescriptorSetLayout，
-    /// 仅重建底层 `RGBA16F` Mip 图像、显存、视图、采样器与步骤描述符；中途失败时自动回滚新分配并保留旧状态零泄漏。
+    /// 两阶段缩放的阶段一（可失败预构建）：
+    /// 保留已编译的 Compute Pipeline 与旧资源不变，仅预分配新尺寸 Mip 图像、显存、视图、采样器与步骤描述符；
+    /// 若返回 `Ok(None)` 表示尺寸与层级未变化无需替换；若后续外部资源分配失败，直接 `drop` 返回的
+    /// [`StagedMipPyramidResize`] 即可自动释放全部新句柄而不破坏旧状态。
     ///
     /// # Safety
-    /// 调用方必须确保 GPU 已空闲（`device_wait_idle` 或对应命令缓冲全部完成），且之后会调用
-    /// `LiquidGlassRenderer::rebind_backdrop` 与 `WaveSweepRenderer::rebind_backdrop` 更新引用本金字塔的描述符。
-    pub unsafe fn resize(
-        &mut self,
+    /// 调用方必须确保 `instance`/`physical_device` 与本金字塔所属 `device` 一致。
+    pub unsafe fn prepare_resize(
+        &self,
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         width: u32,
         height: u32,
         requested_mip_levels: u32,
-    ) -> Result<(), MipPyramidError> {
+    ) -> Result<Option<StagedMipPyramidResize>, MipPyramidError> {
         if width == 0 || height == 0 {
             return Err(MipPyramidError::InvalidDimensions(
                 width,
@@ -356,7 +397,7 @@ impl BackdropMipPyramid {
             && self.extent.height == height
             && self.mip_levels == mip_levels
         {
-            return Ok(());
+            return Ok(None);
         }
 
         let format = self.format;
@@ -382,52 +423,21 @@ impl BackdropMipPyramid {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
 
-        struct ResizeCleanup<'a> {
-            device: &'a ash::Device,
-            image: Option<vk::Image>,
-            memory: Option<vk::DeviceMemory>,
-            full_view: Option<vk::ImageView>,
-            mip_views: Vec<vk::ImageView>,
-            sampler: Option<vk::Sampler>,
-            descriptor_pool: Option<vk::DescriptorPool>,
-        }
-        impl Drop for ResizeCleanup<'_> {
-            fn drop(&mut self) {
-                unsafe {
-                    if let Some(dp) = self.descriptor_pool {
-                        self.device.destroy_descriptor_pool(dp, None);
-                    }
-                    if let Some(s) = self.sampler {
-                        self.device.destroy_sampler(s, None);
-                    }
-                    for v in self.mip_views.drain(..) {
-                        self.device.destroy_image_view(v, None);
-                    }
-                    if let Some(fv) = self.full_view {
-                        self.device.destroy_image_view(fv, None);
-                    }
-                    if let Some(img) = self.image {
-                        self.device.destroy_image(img, None);
-                    }
-                    if let Some(mem) = self.memory {
-                        self.device.free_memory(mem, None);
-                    }
-                }
-            }
-        }
-
-        let mut cleanup = ResizeCleanup {
-            device: &self.device,
+        let mut staged = StagedMipPyramidResize {
+            device: self.device.clone(),
             image: None,
             memory: None,
             full_view: None,
             mip_views: Vec::with_capacity(mip_levels as usize),
             sampler: None,
             descriptor_pool: None,
+            step_sets: Vec::new(),
+            extent,
+            mip_levels,
         };
 
         let image = self.device.create_image(&image_info, None)?;
-        cleanup.image = Some(image);
+        staged.image = Some(image);
         let mem_reqs = self.device.get_image_memory_requirements(image);
         let mem_props = instance.get_physical_device_memory_properties(physical_device);
         let mem_type = find_memory_type(
@@ -441,13 +451,13 @@ impl BackdropMipPyramid {
             .allocation_size(mem_reqs.size)
             .memory_type_index(mem_type);
         let memory = self.device.allocate_memory(&alloc_info, None)?;
-        cleanup.memory = Some(memory);
+        staged.memory = Some(memory);
         self.device.bind_image_memory(image, memory, 0)?;
 
         let full_view = create_image_view(&self.device, image, format, 0, mip_levels)?;
-        cleanup.full_view = Some(full_view);
+        staged.full_view = Some(full_view);
         for level in 0..mip_levels {
-            cleanup
+            staged
                 .mip_views
                 .push(create_image_view(&self.device, image, format, level, 1)?);
         }
@@ -462,7 +472,7 @@ impl BackdropMipPyramid {
             .min_lod(0.0)
             .max_lod((mip_levels - 1) as f32);
         let sampler = self.device.create_sampler(&sampler_info, None)?;
-        cleanup.sampler = Some(sampler);
+        staged.sampler = Some(sampler);
 
         let step_count = (mip_levels - 1) as usize;
         let pool_sizes = [
@@ -479,7 +489,7 @@ impl BackdropMipPyramid {
             .pool_sizes(&pool_sizes)
             .max_sets(step_count as u32);
         let descriptor_pool = self.device.create_descriptor_pool(&pool_info, None)?;
-        cleanup.descriptor_pool = Some(descriptor_pool);
+        staged.descriptor_pool = Some(descriptor_pool);
 
         let layouts = vec![self.descriptor_set_layout; step_count];
         let alloc_sets = vk::DescriptorSetAllocateInfo::default()
@@ -490,10 +500,10 @@ impl BackdropMipPyramid {
         for (idx, &set) in step_sets.iter().enumerate() {
             let src_info = [vk::DescriptorImageInfo::default()
                 .sampler(sampler)
-                .image_view(cleanup.mip_views[idx])
+                .image_view(staged.mip_views[idx])
                 .image_layout(vk::ImageLayout::GENERAL)];
             let dst_info = [vk::DescriptorImageInfo::default()
-                .image_view(cleanup.mip_views[idx + 1])
+                .image_view(staged.mip_views[idx + 1])
                 .image_layout(vk::ImageLayout::GENERAL)];
             let writes = [
                 vk::WriteDescriptorSet::default()
@@ -509,15 +519,24 @@ impl BackdropMipPyramid {
             ];
             self.device.update_descriptor_sets(&writes, &[]);
         }
+        staged.step_sets = step_sets;
+        Ok(Some(staged))
+    }
 
-        // 新资源全部就绪：提取新句柄、解除守卫，再安全销毁旧资源
-        let new_image = cleanup.image.take().unwrap();
-        let new_memory = cleanup.memory.take().unwrap();
-        let new_full_view = cleanup.full_view.take().unwrap();
-        let new_mip_views = std::mem::take(&mut cleanup.mip_views);
-        let new_sampler = cleanup.sampler.take().unwrap();
-        let new_descriptor_pool = cleanup.descriptor_pool.take().unwrap();
-        std::mem::forget(cleanup);
+    /// 两阶段缩放的阶段二（不可失败原子提交）：将已预构建的 [`StagedMipPyramidResize`] 换入并销毁旧资源。
+    ///
+    /// # Safety
+    /// 调用方必须确保 GPU 已空闲且之后立即调用 `rebind_backdrop` 更新引用本金字塔的描述符。
+    pub unsafe fn commit_resize(&mut self, mut staged: StagedMipPyramidResize) {
+        let new_image = staged.image.take().expect("staged image");
+        let new_memory = staged.memory.take().expect("staged memory");
+        let new_full_view = staged.full_view.take().expect("staged full_view");
+        let new_mip_views = std::mem::take(&mut staged.mip_views);
+        let new_sampler = staged.sampler.take().expect("staged sampler");
+        let new_descriptor_pool = staged.descriptor_pool.take().expect("staged descriptor_pool");
+        let new_step_sets = std::mem::take(&mut staged.step_sets);
+        let extent = staged.extent;
+        let mip_levels = staged.mip_levels;
 
         let old_pool = std::mem::replace(&mut self.descriptor_pool, new_descriptor_pool);
         let old_sampler = std::mem::replace(&mut self.sampler, new_sampler);
@@ -525,7 +544,7 @@ impl BackdropMipPyramid {
         let old_full_view = std::mem::replace(&mut self.full_view, new_full_view);
         let old_image = std::mem::replace(&mut self.image, new_image);
         let old_memory = std::mem::replace(&mut self.memory, new_memory);
-        self.step_sets = step_sets;
+        self.step_sets = new_step_sets;
         self.extent = extent;
         self.mip_levels = mip_levels;
 
@@ -537,6 +556,27 @@ impl BackdropMipPyramid {
         self.device.destroy_image_view(old_full_view, None);
         self.device.destroy_image(old_image, None);
         self.device.free_memory(old_memory, None);
+    }
+
+    /// 零管线重编动态缩放：保留已编译的 13-Tap Compute Pipeline、ShaderModule 与 DescriptorSetLayout，
+    /// 仅重建底层 `RGBA16F` Mip 图像、显存、视图、采样器与步骤描述符；中途失败时自动回滚新分配并保留旧状态零泄漏。
+    ///
+    /// # Safety
+    /// 调用方必须确保 GPU 已空闲（`device_wait_idle` 或对应命令缓冲全部完成），且之后会调用
+    /// `LiquidGlassRenderer::rebind_backdrop` 与 `WaveSweepRenderer::rebind_backdrop` 更新引用本金字塔的描述符。
+    pub unsafe fn resize(
+        &mut self,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        width: u32,
+        height: u32,
+        requested_mip_levels: u32,
+    ) -> Result<(), MipPyramidError> {
+        if let Some(staged) =
+            self.prepare_resize(instance, physical_device, width, height, requested_mip_levels)?
+        {
+            self.commit_resize(staged);
+        }
         Ok(())
     }
 
